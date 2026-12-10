@@ -26,6 +26,7 @@ func TestNotAGitRepo(t *testing.T) {
 		"GetWorkingDirectory": func() error { _, err := c.GetWorkingDirectory(); return err },
 		"GetCurrentBranch":    func() error { _, err := c.GetCurrentBranch(); return err },
 		"IsCleanWorkingTree":  func() error { _, err := c.IsCleanWorkingTree(); return err },
+		"HeadCommit":          func() error { _, err := c.HeadCommit(); return err },
 	}
 	for name, query := range queries {
 		if query() == nil {
@@ -41,8 +42,14 @@ func TestIsGitRepo(t *testing.T) {
 	if !NewClient(r.Dir).IsGitRepo() || NewClient(r.Dir).HasCommits() {
 		t.Fatal("new repository: want IsGitRepo and no commits")
 	}
+	if _, err := NewClient(r.Dir).HeadCommit(); err == nil {
+		t.Error("HeadCommit() before the first commit: want an error")
+	}
 	r.Write("sub/a.txt", "a\n")
 	r.Commit("init")
+	if got, want := mustHead(t, NewClient(r.Dir)), r.Git("rev-parse", "HEAD"); got != want {
+		t.Errorf("HeadCommit() = %q, want %q", got, want)
+	}
 
 	worktree := filepath.Join(t.TempDir(), "wt")
 	r.Git("worktree", "add", "-q", "-b", "wt", worktree)
@@ -77,4 +84,13 @@ func TestStatus(t *testing.T) {
 	if clean, err := c.IsCleanWorkingTree(); err != nil || clean {
 		t.Errorf("after a change IsCleanWorkingTree() = %v, %v; want dirty", clean, err)
 	}
+}
+
+func mustHead(t *testing.T, c *Client) string {
+	t.Helper()
+	head, err := c.HeadCommit()
+	if err != nil {
+		t.Fatalf("HeadCommit(): %v", err)
+	}
+	return head
 }

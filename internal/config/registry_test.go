@@ -19,17 +19,9 @@ func TestRegistryTags(t *testing.T) {
 	}
 }
 
-// The push checks: the multiarch example (push: true) passes; kaniko with
-// several architectures only warns.
+// The push check: the multiarch example (push: true) passes.
 func TestValidatePush(t *testing.T) {
 	if err := examples.Load(t, examples.MultiArch).ValidatePush(); err != nil {
 		t.Errorf("multiarch example: ValidatePush() = %v", err)
-	}
-	cfg := examples.Files(t, map[string]string{
-		"config.yaml": "config:\n  builder: kaniko\n  push: true\n  architectures: [linux/amd64, linux/arm64]\n" +
-			"  registry:\n    owner: myorg\nimages:\n  app:\n    version: 1.0.0\n",
-	})
-	if err := cfg.ValidatePush(); err != nil {
-		t.Errorf("kaniko multi-arch: ValidatePush() = %v, want only a warning", err)
 	}
 }

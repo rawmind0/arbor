@@ -362,11 +362,11 @@ func TestFormatter_EdgeCases(t *testing.T) {
 	})
 }
 
-// The commands script runs every step of every image (the push after a
-// single-arch build too) and quotes what the shell would split: the login's
-// `sh -c` script.
+// The commands script runs every step of every image (podman: drop the old
+// local list, build, push) and quotes what the shell would split: the `sh -c`
+// scripts of the login and the cleanup.
 func TestFormatter_CommandsRunEveryStep(t *testing.T) {
-	plan := planFromExample(t, examples.MultiArch, builder.ModeNormal)
+	plan := planFromExample(t, examples.Podman, builder.ModeNormal)
 	for _, format := range []string{"commands", "human"} {
 		var buf bytes.Buffer
 		if err := NewFormatter(plan, &buf).Format(format); err != nil {
@@ -374,9 +374,10 @@ func TestFormatter_CommandsRunEveryStep(t *testing.T) {
 		}
 		out := buf.String()
 		for _, want := range []string{
-			`sh -c 'echo "$REGISTRY_PASSWORD" | docker login -u "$REGISTRY_USERNAME" --password-stdin registry.example.com'`,
-			"docker push registry.example.com/myorg/agent:1.0.0",
-			"docker push registry.example.com/myorg/agent-app:1.0.0",
+			`sh -c 'printf "%s" "$REGISTRY_PASSWORD" | podman login -u "$REGISTRY_USERNAME" --password-stdin registry.example.com'`,
+			`sh -c 'podman manifest rm registry.example.com/myorg/alpine:3.20.0 >/dev/null 2>&1 || true'`,
+			"podman build --platform linux/amd64,linux/arm64 --manifest registry.example.com/myorg/alpine:3.20.0 --jobs 2 ",
+			"podman manifest push --all registry.example.com/myorg/app:v1.0.0 docker://registry.example.com/myorg/app:v1.0.0",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s output misses %q:\n%s", format, want, out)
@@ -390,8 +391,8 @@ func TestShellJoin(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"docker", "build", "-t", "a/b:1.0", "--label", "build.date=2026-01-01T00:00:00+01:00", "."},
-			"docker build -t a/b:1.0 --label build.date=2026-01-01T00:00:00+01:00 ."},
+		{[]string{"docker", "build", "-t", "a/b:1.0", "--label", "image.version=1.0", "."},
+			"docker build -t a/b:1.0 --label image.version=1.0 ."},
 		{[]string{"sh", "-c", "echo $X | y"}, `sh -c 'echo $X | y'`},
 		{[]string{"echo", "it's"}, `echo 'it'\''s'`},
 		{[]string{"echo", ""}, `echo ''`},

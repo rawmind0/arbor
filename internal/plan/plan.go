@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rawmind0/arbor/internal/builder"
 )
 
 // BuildPlan represents a complete build execution plan
@@ -33,11 +35,13 @@ type PlanMetadata struct {
 	Generated   time.Time     `json:"generated" yaml:"generated"`
 	ConfigFile  string        `json:"config_file" yaml:"config_file"`
 	Builder     string        `json:"builder" yaml:"builder"`
+	Push        bool          `json:"push" yaml:"push"` // images are pushed (else loaded locally)
+	SBOM        bool          `json:"sbom" yaml:"sbom"` // images get an SBOM attestation
 	GitInfo     *GitInfo      `json:"git_info,omitempty" yaml:"git_info,omitempty"`
 	ChangedOnly bool          `json:"changed_only" yaml:"changed_only"`
 	TotalImages int           `json:"total_images" yaml:"total_images"`
 	Workers     int           `json:"workers" yaml:"workers"`
-	TaskTimeout time.Duration `json:"task_timeout" yaml:"task_timeout"` // Timeout for individual tasks
+	TaskTimeout time.Duration `json:"task_timeout" yaml:"task_timeout"` // Time limit for each image's build (all of its steps)
 }
 
 // GitInfo contains git repository information
@@ -62,8 +66,8 @@ type BuildCommand struct {
 	DockerfilePath string `json:"dockerfile_path" yaml:"dockerfile_path"`
 	BuildContext   string `json:"build_context" yaml:"build_context"`
 
-	// The actual command to execute (the build step). When Steps is non-empty
-	// the executor runs Steps instead (build, push per arch, then manifest).
+	// Command is the first step. When Steps is non-empty the executor runs
+	// Steps instead (the image's full sequence: build and, with push, push).
 	Command []string   `json:"command" yaml:"command"`
 	Steps   [][]string `json:"steps,omitempty" yaml:"steps,omitempty"`
 
@@ -227,6 +231,27 @@ func (c *BuildCommand) PlatformCount() int {
 		return 1
 	}
 	return n
+}
+
+// LocalLoadNeed returns why running the plan needs Docker's containerd image
+// store, or "" when it doesn't. Without push, docker loads every image into the
+// local store, and the classic store can't hold several platforms of one image
+// or an SBOM attestation (docker fails the build).
+func (p *BuildPlan) LocalLoadNeed() string {
+	if p.Metadata.Builder != builder.BuilderDocker || p.Metadata.Push {
+		return ""
+	}
+	if p.Metadata.SBOM {
+		return "loading SBOM attestations"
+	}
+	for _, queue := range p.Queues {
+		for i := range queue.Commands {
+			if c := &queue.Commands[i]; c.PlatformCount() > 1 {
+				return fmt.Sprintf("loading multi-platform image %s", c.ImageTag)
+			}
+		}
+	}
+	return ""
 }
 
 // GetTotalPlatforms returns the total number of platform builds across all

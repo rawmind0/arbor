@@ -33,8 +33,28 @@ var (
 	dryRun           bool
 	withErrors       bool
 	push             bool
+	sbom             bool
 	logLevel         = logging.NewLevelFlag(logging.DefaultLevel())
 )
+
+// checkImageStore fails when the plan loads into Docker's local image store
+// something only the containerd image store can hold (several platforms of an
+// image, or SBOM attestations) and the daemon uses the classic store.
+func checkImageStore(p *plan.BuildPlan) error {
+	need := p.LocalLoadNeed()
+	if need == "" {
+		return nil
+	}
+	ok, err := builder.ContainerdImageStore()
+	if err != nil {
+		return fmt.Errorf("%s needs Docker's containerd image store, and checking it failed: %w", need, err)
+	}
+	if !ok {
+		return fmt.Errorf("%s needs Docker's containerd image store (the default since Docker 29), "+
+			"but the daemon uses the classic store: enable the containerd image store or push the images", need)
+	}
+	return nil
+}
 
 // SetPlatform sets the default platform for config
 func SetPlatform(platform string) {
@@ -59,6 +79,9 @@ func loadConfigured(cmd *cobra.Command) (*config.Config, error) {
 	}
 	if cmd.Flags().Changed("push") {
 		c["push"] = push
+	}
+	if cmd.Flags().Changed("sbom") {
+		c["sbom"] = sbom
 	}
 	if taskTimeout != "" {
 		c["task_timeout"] = taskTimeout
@@ -259,13 +282,6 @@ When generating one, the same checks as 'plan' apply.`,
 				log.Warn().Err(err).Msg("builder validation failed; you may encounter issues during the build process")
 			}
 
-			// A multi-arch image must be pushed (its manifest cannot be loaded
-			// locally); enforce this only at build time so plan stays a
-			// lenient preview.
-			if err := cfg.ValidateMultiArchPush(); err != nil {
-				return err
-			}
-
 			var done bool
 			buildPlan, done, err = plan.Resolve(cfg)
 			if err != nil {
@@ -279,6 +295,15 @@ When generating one, the same checks as 'plan' apply.`,
 			// Override workers if specified
 			if workers > 0 {
 				buildPlan.Metadata.Workers = workers
+			}
+		}
+
+		// Without push, docker loads every image locally: check up front that the
+		// daemon's image store can hold what this plan loads, instead of failing
+		// mid-build. Dry runs build nothing.
+		if !dryRun {
+			if err := checkImageStore(buildPlan); err != nil {
+				return err
 			}
 		}
 
@@ -388,10 +413,11 @@ func init() {
 	planCmd.Flags().StringVar(&outputPath, "output", "", "save plan to file (JSON for .json, else YAML, unless --format is set)")
 	planCmd.Flags().StringVar(&planFormat, "format", "human", "output format: human, json, yaml, commands, graph")
 	planCmd.Flags().StringSliceVar(&sourcesGlob, "sources", nil, "glob patterns for additional image source files")
-	planCmd.Flags().StringVar(&taskTimeout, "task-timeout", "", "timeout for individual tasks (e.g., '300s', '5m')")
+	planCmd.Flags().StringVar(&taskTimeout, "task-timeout", "", "time limit for each image's build, all of its steps (e.g., '300s', '5m')")
 	planCmd.Flags().BoolVar(&dryRun, "dry-run", false, "generate plan with mock tasks for testing")
 	planCmd.Flags().BoolVar(&withErrors, "with-errors", false, "when used with --dry-run, simulate random build errors")
-	planCmd.Flags().BoolVar(&push, "push", false, "include tag/push + manifest steps in the plan (requires config.registry.owner)")
+	planCmd.Flags().BoolVar(&push, "push", false, "push each image to the registry instead of keeping it local (requires config.registry.owner)")
+	planCmd.Flags().BoolVar(&sbom, "sbom", false, "attach an SBOM attestation to every image (docker only)")
 	planCmd.Flags().BoolVar(&skipVersionCheck, "skip-version-check", false, "skip the version consistency check")
 
 	// Build command flags
@@ -400,10 +426,11 @@ func init() {
 	buildCmd.Flags().IntVar(&workers, "workers", 0, "number of parallel workers (0 = use config/plan default)")
 	buildCmd.Flags().StringVar(&baseRef, "base-ref", "", "git reference changes are measured from (default: master, then main)")
 	buildCmd.Flags().StringSliceVar(&sourcesGlob, "sources", nil, "glob patterns for additional image source files")
-	buildCmd.Flags().StringVar(&taskTimeout, "task-timeout", "", "timeout for individual tasks (e.g., '300s', '5m')")
+	buildCmd.Flags().StringVar(&taskTimeout, "task-timeout", "", "time limit for each image's build, all of its steps (e.g., '300s', '5m')")
 	buildCmd.Flags().BoolVar(&dryRun, "dry-run", false, "simulate builds with mock tasks for testing")
 	buildCmd.Flags().BoolVar(&withErrors, "with-errors", false, "when used with --dry-run, simulate random build errors")
-	buildCmd.Flags().BoolVar(&push, "push", false, "tag and push each arch, then create+push the manifest (requires config.registry.owner; creds from REGISTRY_USERNAME/REGISTRY_PASSWORD)")
+	buildCmd.Flags().BoolVar(&push, "push", false, "push each image to the registry instead of keeping it local (requires config.registry.owner; creds from REGISTRY_USERNAME/REGISTRY_PASSWORD)")
+	buildCmd.Flags().BoolVar(&sbom, "sbom", false, "attach an SBOM attestation to every image (docker only; without push needs the containerd image store)")
 	buildCmd.Flags().BoolVar(&skipVersionCheck, "skip-version-check", false, "skip the version consistency check (when generating plan)")
 
 	rootCmd.AddCommand(validateCmd)

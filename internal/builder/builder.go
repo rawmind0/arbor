@@ -20,7 +20,6 @@ const (
 	BuilderDocker    = "docker"
 	BuilderPodman    = "podman"
 	BuilderBuildah   = "buildah"
-	BuilderKaniko    = "kaniko"
 	BuilderMock      = "mock"
 	BuilderMockError = "mock-error"
 )
@@ -40,20 +39,18 @@ func GetBuilder(name string, mode BuilderMode) (Builder, error) {
 
 	switch name {
 	case BuilderDocker:
-		realBuilder = NewDockerCompatible(BuilderDocker)
+		realBuilder = NewDocker()
 	case BuilderPodman:
-		realBuilder = NewDockerCompatible(BuilderPodman)
+		realBuilder = NewBuildah(BuilderPodman)
 	case BuilderBuildah:
-		realBuilder = NewBuildah()
-	case BuilderKaniko:
-		realBuilder = NewKaniko()
+		realBuilder = NewBuildah(BuilderBuildah)
 	case BuilderMock:
 		// Legacy: direct mock request gets mock wrapper around docker
-		realBuilder = NewDockerCompatible(BuilderDocker)
+		realBuilder = NewDocker()
 		mode = ModeMock // Force mock mode
 	case BuilderMockError:
 		// Legacy: direct mock-error request gets mock wrapper around docker
-		realBuilder = NewDockerCompatible(BuilderDocker)
+		realBuilder = NewDocker()
 		mode = ModeMockError // Force mock mode
 	default:
 		return nil, fmt.Errorf("unsupported builder: %s", name)
@@ -89,5 +86,5 @@ func IsBuilderSupported(name string) bool {
 
 // GetSupportedBuilders returns a list of supported builders
 func GetSupportedBuilders() []string {
-	return []string{BuilderDocker, BuilderPodman, BuilderBuildah, BuilderKaniko, BuilderMock, BuilderMockError}
+	return []string{BuilderDocker, BuilderPodman, BuilderBuildah, BuilderMock, BuilderMockError}
 }

@@ -49,13 +49,6 @@ func TestGetBuilder(t *testing.T) {
 			wantType:    "buildah",
 		},
 		{
-			name:        "kaniko builder",
-			builderName: "kaniko",
-			mode:        ModeNormal,
-			wantErr:     false,
-			wantType:    "kaniko",
-		},
-		{
 			name:        "docker with spaces",
 			builderName: "  docker  ",
 			mode:        ModeNormal,
@@ -115,7 +108,7 @@ func TestIsBuilderSupported(t *testing.T) {
 		{"docker supported", "docker", true},
 		{"podman supported", "podman", true},
 		{"buildah supported", "buildah", true},
-		{"kaniko supported", "kaniko", true},
+		{"kaniko not supported", "kaniko", false},
 		{"unknown not supported", "unknown", false},
 		{"empty not supported", "", false},
 	}
@@ -132,11 +125,11 @@ func TestIsBuilderSupported(t *testing.T) {
 func TestGetSupportedBuilders(t *testing.T) {
 	supported := GetSupportedBuilders()
 
-	if len(supported) != 6 {
-		t.Errorf("GetSupportedBuilders() returned %d builders, want 6", len(supported))
+	if len(supported) != 5 {
+		t.Errorf("GetSupportedBuilders() returned %d builders, want 5", len(supported))
 	}
 
-	expected := []string{BuilderDocker, BuilderPodman, BuilderBuildah, BuilderKaniko, BuilderMock, BuilderMockError}
+	expected := []string{BuilderDocker, BuilderPodman, BuilderBuildah, BuilderMock, BuilderMockError}
 	for _, exp := range expected {
 		found := false
 		for _, got := range supported {
@@ -151,8 +144,8 @@ func TestGetSupportedBuilders(t *testing.T) {
 	}
 }
 
-func TestDockerCompatible_BuildCommand(t *testing.T) {
-	cmd := NewDockerCompatible("docker").BuildSteps(BuildOptions{
+func TestDocker_BuildCommand(t *testing.T) {
+	cmd := NewDocker().BuildSteps(BuildOptions{
 		ImageTag:       "myapp:v1.0.0",
 		DockerfilePath: "Dockerfile",
 		BuildContext:   ".",
@@ -162,8 +155,8 @@ func TestDockerCompatible_BuildCommand(t *testing.T) {
 		ExtraArgs:      []string{"--no-cache"},
 	})[0]
 
-	if cmd[0] != "docker" || cmd[1] != "build" {
-		t.Errorf("expected single-arch 'docker build' (no buildx), got %v", cmd[:2])
+	if cmd[0] != "docker" || cmd[1] != "buildx" || cmd[2] != "build" {
+		t.Errorf("expected 'docker buildx build', got %v", cmd[:3])
 	}
 	cmdStr := strings.Join(cmd, " ")
 	for _, check := range []string{
@@ -179,13 +172,13 @@ func TestDockerCompatible_BuildCommand(t *testing.T) {
 	}
 }
 
-func TestDockerCompatible_EmptyOptionalParams(t *testing.T) {
-	cmd := NewDockerCompatible("docker").BuildSteps(BuildOptions{
+func TestDocker_EmptyOptionalParams(t *testing.T) {
+	cmd := NewDocker().BuildSteps(BuildOptions{
 		ImageTag: "myapp:v1.0.0", DockerfilePath: "Dockerfile", BuildContext: ".",
 	})[0]
 	cmdStr := strings.Join(cmd, " ")
-	if !strings.Contains(cmdStr, "docker build") || strings.Contains(cmdStr, "buildx") {
-		t.Error("single-arch should contain plain 'docker build' (no buildx)")
+	if !strings.HasPrefix(cmdStr, "docker buildx build ") || !strings.Contains(cmdStr, "--load") {
+		t.Errorf("should be 'docker buildx build ... --load', got %q", cmdStr)
 	}
 	if strings.Contains(cmdStr, "--platform") {
 		t.Error("should not contain --platform when no platforms specified")
@@ -196,31 +189,15 @@ func TestDockerCompatible_EmptyOptionalParams(t *testing.T) {
 }
 
 func TestBuildah_BuildCommand(t *testing.T) {
-	cmd := NewBuildah().BuildSteps(BuildOptions{
+	cmd := NewBuildah(BuilderBuildah).BuildSteps(BuildOptions{
 		ImageTag: "myapp:v1.0.0", DockerfilePath: "Dockerfile", BuildContext: ".",
 		Platforms: []string{"linux/amd64"},
-	})[0]
+	})[1]
 	if cmd[0] != "buildah" || cmd[1] != "build" {
 		t.Errorf("expected 'buildah build', got %v", cmd[:2])
 	}
 	if !strings.Contains(strings.Join(cmd, " "), "--platform linux/amd64") {
 		t.Error("missing --platform")
-	}
-}
-
-func TestKaniko_BuildCommand(t *testing.T) {
-	cmd := NewKaniko().BuildSteps(BuildOptions{
-		ImageTag: "myapp:v1.0.0", DockerfilePath: "Dockerfile", BuildContext: "dir://workspace",
-		BuildArgs: map[string]string{"VERSION": "1.0.0"},
-	})[0]
-	if cmd[0] != "/kaniko/executor" {
-		t.Errorf("expected '/kaniko/executor', got %s", cmd[0])
-	}
-	cmdStr := strings.Join(cmd, " ")
-	for _, check := range []string{"--dockerfile Dockerfile", "--context dir://workspace", "--destination myapp:v1.0.0"} {
-		if !strings.Contains(cmdStr, check) {
-			t.Errorf("missing: %s", check)
-		}
 	}
 }
 

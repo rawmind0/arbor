@@ -2,8 +2,6 @@ package plan
 
 import (
 	"fmt"
-	"maps"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +18,7 @@ import (
 type Generator struct {
 	config    *config.Config
 	gitClient *git.Client
+	revision  string // HEAD commit (+"-dirty"), for the revision label ("" without a commit)
 }
 
 // NewGenerator creates a new plan generator
@@ -44,8 +43,17 @@ func (g *Generator) GenerateChanged() (*BuildPlan, error) {
 // generate builds one queue per source, in config.SourceIDs order. With
 // changedOnly, each queue holds only the changed images and their dependents.
 func (g *Generator) generate(changedOnly bool) (*BuildPlan, error) {
+	bld, err := builder.GetBuilder(g.config.Config.Builder, g.builderMode())
+	if err != nil {
+		return nil, err
+	}
+	gitInfo, err := g.gitInfo()
+	if err != nil {
+		return nil, err
+	}
+	g.revision = revision(gitInfo)
 	plan := &BuildPlan{
-		Metadata: g.createMetadata(changedOnly, 0),
+		Metadata: g.createMetadata(changedOnly, gitInfo),
 		Queues:   []Queue{},
 	}
 
@@ -64,12 +72,14 @@ func (g *Generator) generate(changedOnly bool) (*BuildPlan, error) {
 			continue
 		}
 
-		plan.Queues = append(plan.Queues, g.buildSourceQueue(sourceID, sourceGraph, nodes))
+		plan.Queues = append(plan.Queues, g.buildSourceQueue(bld, sourceID, sourceGraph, nodes))
 		totalImages += len(nodes)
 	}
 
 	plan.Metadata.TotalImages = totalImages
-	g.setLogin(plan)
+	if g.config.Config.Push {
+		plan.Login = [][]string{bld.LoginCommand(g.config.Config.Registry.URL)}
+	}
 	return plan, nil
 }
 
@@ -85,6 +95,43 @@ func buildOrder(nodes []*graph.Node) []*graph.Node {
 	return nodes
 }
 
+// gitInfo reads the repository state the plan records and labels images with:
+// branch, HEAD commit and whether the working tree is clean. Outside a git
+// repository, or in one without commits, there is no commit to describe, so it
+// returns nil. Any other git failure is an error: the plan must not record (or
+// label images with) a wrong state.
+func (g *Generator) gitInfo() (*GitInfo, error) {
+	if !g.gitClient.IsGitRepo() || !g.gitClient.HasCommits() {
+		return nil, nil
+	}
+	branch, err := g.gitClient.GetCurrentBranch()
+	if err != nil {
+		return nil, fmt.Errorf("git info: %w", err)
+	}
+	commit, err := g.gitClient.HeadCommit()
+	if err != nil {
+		return nil, fmt.Errorf("git info: %w", err)
+	}
+	clean, err := g.gitClient.IsCleanWorkingTree()
+	if err != nil {
+		return nil, fmt.Errorf("git info: %w", err)
+	}
+	return &GitInfo{Branch: branch, Commit: commit, IsClean: clean}, nil
+}
+
+// revision is the revision label value: the HEAD commit, with "-dirty" when the
+// working tree has uncommitted changes ("" without git info).
+func revision(info *GitInfo) string {
+	switch {
+	case info == nil:
+		return ""
+	case !info.IsClean:
+		return info.Commit + "-dirty"
+	default:
+		return info.Commit
+	}
+}
+
 // builderMode returns the configured builder mode (defaulting to normal).
 func (g *Generator) builderMode() builder.BuilderMode {
 	mode := builder.BuilderMode(g.config.Config.Mode)
@@ -94,29 +141,19 @@ func (g *Generator) builderMode() builder.BuilderMode {
 	return mode
 }
 
-// setLogin attaches the one-time registry login step to the plan when pushing.
-func (g *Generator) setLogin(plan *BuildPlan) {
-	if !g.config.Config.Push {
-		return
-	}
-	if b, err := builder.GetBuilder(g.config.Config.Builder, g.builderMode()); err == nil {
-		plan.Login = [][]string{b.LoginCommand(g.config.Config.Registry.URL)}
-	}
-}
-
 // buildSourceQueue builds one queue for a source: one command per image, batches
 // by graph level. Each image command handles all of its architectures.
-func (g *Generator) buildSourceQueue(id string, sourceGraph *graph.Graph, nodes []*graph.Node) Queue {
+func (g *Generator) buildSourceQueue(bld builder.Builder, id string, sourceGraph *graph.Graph, nodes []*graph.Node) Queue {
 	commands := make([]BuildCommand, 0, len(nodes))
 	for _, node := range nodes {
-		commands = append(commands, g.createBuildCommand(sourceGraph, node))
+		commands = append(commands, g.createBuildCommand(bld, sourceGraph, node))
 	}
 	return Queue{ID: id, Batches: g.createBatches(nodes), Commands: commands}
 }
 
-// createBuildCommand creates the build (and, when pushing, push) step sequence
-// for one image: a single multi-platform build for all of its architectures.
-func (g *Generator) createBuildCommand(sourceGraph *graph.Graph, node *graph.Node) BuildCommand {
+// createBuildCommand creates the step sequence for one image: one build for all
+// of its architectures, kept locally or (with push) pushed to the registry.
+func (g *Generator) createBuildCommand(bld builder.Builder, sourceGraph *graph.Graph, node *graph.Node) BuildCommand {
 	img := node.Image
 	reg := g.config.Config.Registry
 	cmd := BuildCommand{
@@ -136,23 +173,13 @@ func (g *Generator) createBuildCommand(sourceGraph *graph.Graph, node *graph.Nod
 		BuildContext:   cmd.BuildContext,
 		Platforms:      img.Architectures,
 		Push:           g.config.Config.Push,
+		SBOM:           g.config.Config.SBOM,
 		BuildArgs:      cmd.BuildArgs,
 		Labels:         cmd.Labels,
 	}
 
-	bld, err := builder.GetBuilder(g.config.Config.Builder, g.builderMode())
-	if err != nil {
-		cmd.Command = g.generateFallbackCommand(opts)
-		return cmd
-	}
-	// Multi-arch images must be pushed (a manifest cannot be loaded locally);
-	// single-arch images build and load locally so children resolve FROM.
-	if len(img.Architectures) > 1 {
-		cmd.Steps = bld.BuildMultiSteps(opts)
-	} else {
-		cmd.Steps = bld.BuildSteps(opts)
-	}
-	cmd.Command = cmd.Steps[0] // first build step, for Validate/formatter display
+	cmd.Steps = bld.BuildSteps(opts)
+	cmd.Command = cmd.Steps[0] // first step; the executor and formatters use Steps
 	return cmd
 }
 
@@ -170,23 +197,6 @@ func buildArgs(sourceGraph *graph.Graph, node *graph.Node) map[string]string {
 		args[config.BaseArg] = base
 	}
 	return args
-}
-
-// generateFallbackCommand creates a docker-style multi-platform build when the
-// configured builder is not found.
-func (g *Generator) generateFallbackCommand(opts builder.BuildOptions) []string {
-	args := []string{g.config.Config.Builder, "build"}
-	if len(opts.Platforms) > 0 {
-		args = append(args, "--platform", strings.Join(opts.Platforms, ","))
-	}
-	args = append(args, "-f", opts.DockerfilePath, "-t", opts.ImageTag)
-	for _, key := range slices.Sorted(maps.Keys(opts.BuildArgs)) {
-		args = append(args, "--build-arg", fmt.Sprintf("%s=%s", key, opts.BuildArgs[key]))
-	}
-	for _, key := range slices.Sorted(maps.Keys(opts.Labels)) {
-		args = append(args, "--label", fmt.Sprintf("%s=%s", key, opts.Labels[key]))
-	}
-	return append(args, opts.BuildContext)
 }
 
 // createBatches groups nodes by execution level into batches
@@ -217,36 +227,26 @@ func (g *Generator) createBatches(nodes []*graph.Node) []Batch {
 	return result
 }
 
-// createMetadata creates plan metadata
-func (g *Generator) createMetadata(changedOnly bool, totalImages int) PlanMetadata {
-	metadata := PlanMetadata{
+// createMetadata creates plan metadata; gitInfo is nil outside git (see gitInfo).
+func (g *Generator) createMetadata(changedOnly bool, gitInfo *GitInfo) PlanMetadata {
+	return PlanMetadata{
 		Version:     "1.0.0",
 		Generated:   time.Now(),
 		ConfigFile:  "config.yaml", // Default config file name
 		Builder:     g.config.Config.Builder,
+		Push:        g.config.Config.Push,
+		SBOM:        g.config.Config.SBOM,
 		ChangedOnly: changedOnly,
-		TotalImages: totalImages,
 		Workers:     g.config.Config.Workers,
 		TaskTimeout: g.config.GetTaskTimeout(),
+		GitInfo:     gitInfo,
 	}
-
-	// Add git info if in a git repo
-	if g.gitClient.IsGitRepo() {
-		gitInfo := &GitInfo{}
-
-		if branch, err := g.gitClient.GetCurrentBranch(); err == nil {
-			gitInfo.Branch = branch
-		}
-
-		if clean, err := g.gitClient.IsCleanWorkingTree(); err == nil {
-			gitInfo.IsClean = clean
-		}
-
-		metadata.GitInfo = gitInfo
-	}
-
-	return metadata
 }
+
+// RevisionLabel is the standard OCI label holding the commit an image is built
+// from, set inside a git repository: the HEAD commit, with a "-dirty" suffix
+// when the working tree has uncommitted changes.
+const RevisionLabel = "org.opencontainers.image.revision"
 
 // mergeLabels merges global and image-specific labels
 func (g *Generator) mergeLabels(img *config.ImageConfig) map[string]string {
@@ -268,7 +268,9 @@ func (g *Generator) mergeLabels(img *config.ImageConfig) map[string]string {
 	if img.Parent != "" {
 		merged["image.parent"] = img.Parent
 	}
-	merged["build.date"] = time.Now().Format(time.RFC3339)
+	if g.revision != "" {
+		merged[RevisionLabel] = g.revision
+	}
 
 	return merged
 }

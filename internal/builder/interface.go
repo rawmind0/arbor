@@ -8,19 +8,13 @@ import (
 
 // Builder defines the interface for container image builders
 type Builder interface {
-	// BuildSteps returns the command sequence to build a SINGLE platform and
-	// load the result into the local image store (also pushing when opts.Push).
-	// Used for single-arch images so a child's `FROM name:version` resolves
-	// locally without a registry round-trip.
+	// BuildSteps returns the command sequence that builds every platform of
+	// one image (one or many) under opts.ImageTag. Without opts.Push the result
+	// stays in the local image store, so a child's `FROM name:version` resolves
+	// locally; with opts.Push it is pushed to the registry. Each builder encodes
+	// its own mechanism (docker buildx --load/--push; buildah/podman --manifest +
+	// manifest push).
 	BuildSteps(opts BuildOptions) [][]string
-
-	// BuildMultiSteps returns the command sequence to build ALL the requested
-	// platforms and push the multi-arch manifest. It is only valid when
-	// opts.Push is set: a multi-platform result cannot be loaded into the local
-	// image store, so it must live in a registry for the next hierarchy level to
-	// consume it. Each builder encodes its own mechanism (docker buildx --push;
-	// buildah/podman --manifest + manifest push).
-	BuildMultiSteps(opts BuildOptions) [][]string
 
 	// LoginCommand authenticates to the registry url, reading credentials from
 	// the REGISTRY_USERNAME / REGISTRY_PASSWORD environment variables.
@@ -41,7 +35,8 @@ type BuildOptions struct {
 	DockerfilePath string
 	BuildContext   string
 	Platforms      []string // target platforms, e.g. ["linux/amd64", "linux/arm64"]
-	Push           bool     // build and push the multi-arch manifest
+	Push           bool     // push the result to the registry (else keep it local)
+	SBOM           bool     // attach an SBOM attestation (docker only)
 	BuildArgs      map[string]string
 	Labels         map[string]string
 	ExtraArgs      []string // For additional parameters

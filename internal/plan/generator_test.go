@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -87,9 +88,8 @@ func TestGenerate_DoesNotMutateImageArgs(t *testing.T) {
 	}
 }
 
-// Push (multiarch example), after login: a multi-arch image is one
-// multi-platform build that pushes; a single-arch one (agent, amd64 only, and
-// its child) builds locally, then pushes.
+// Push (multiarch example), after login: every image, single-arch (agent,
+// amd64 only, and its child) or multi-arch, is one buildx build that pushes.
 func TestGenerate_Push(t *testing.T) {
 	cfg := examples.Load(t, "multiarch")
 	p, err := NewGenerator(cfg).Generate()
@@ -100,29 +100,20 @@ func TestGenerate_Push(t *testing.T) {
 		t.Error("expected plan.Login to be set when pushing")
 	}
 	for _, c := range p.Queues[0].Commands {
+		if len(c.Steps) != 1 {
+			t.Fatalf("%s: want 1 step, got %v", c.ImageName, c.Steps)
+		}
 		build := strings.Join(c.Steps[0], " ")
-		want := []string{"docker buildx build", "--platform linux/amd64,linux/arm64", "-t " + c.ImageTag, "--push"}
-		steps := 1
-		if c.Architecture == "linux/amd64" {
-			want = []string{"docker build", "--platform linux/amd64", "-t " + c.ImageTag}
-			steps = 2
-		}
-		if len(c.Steps) != steps {
-			t.Fatalf("%s: want %d steps, got %v", c.ImageName, steps, c.Steps)
-		}
-		for _, w := range want {
+		for _, w := range []string{"docker buildx build", "--platform " + c.Architecture, "-t " + c.ImageTag, "--push"} {
 			if !strings.Contains(build, w) {
 				t.Errorf("%s: %q missing %q", c.ImageName, build, w)
 			}
 		}
-		if steps == 2 && strings.Join(c.Steps[1], " ") != "docker push "+c.ImageTag {
-			t.Errorf("%s: push step = %v", c.ImageName, c.Steps[1])
-		}
 	}
 }
 
-// Without push the same images still build their own platforms, with no
-// login or push.
+// Without push the same images, multi-arch ones too, build their own platforms
+// into the local image store (--load), with no login or push.
 func TestGenerate_NoPushBuildsAllArches(t *testing.T) {
 	cfg := examples.Load(t, "multiarch")
 	cfg.Config.Push = false
@@ -135,8 +126,64 @@ func TestGenerate_NoPushBuildsAllArches(t *testing.T) {
 	}
 	for _, c := range p.Queues[0].Commands {
 		s := strings.Join(c.Steps[0], " ")
-		if len(c.Steps) != 1 || !strings.Contains(s, "--platform "+c.Architecture) || strings.Contains(s, "--push") {
-			t.Errorf("%s: want one build for %s and no push: %v", c.ImageName, c.Architecture, c.Steps)
+		if len(c.Steps) != 1 || !strings.Contains(s, "--platform "+c.Architecture) || !strings.Contains(s, "--load") || strings.Contains(s, "--push") {
+			t.Errorf("%s: want one build for %s, loaded and not pushed: %v", c.ImageName, c.Architecture, c.Steps)
+		}
+	}
+}
+
+// Without a commit to point to (outside git, or in a repository before its
+// first commit) the plan has no git info and images no revision label.
+func TestGenerate_NoRevisionWithoutCommit(t *testing.T) {
+	examples.Files(t, map[string]string{
+		"config.yaml":         "images:\n  base:\n    version: 1.0.0\n",
+		"src/Dockerfile.base": "FROM alpine:3.20\n",
+	})
+	cfg := examples.LoadFrom(t, "config.yaml")
+	for _, state := range []string{"outside git", "no commits"} {
+		if state == "no commits" {
+			if out, err := exec.Command("git", "init", "-q").CombinedOutput(); err != nil {
+				t.Fatalf("git init: %v\n%s", err, out)
+			}
+		}
+		p, err := NewGenerator(cfg).Generate()
+		if err != nil {
+			t.Fatalf("%s: %v", state, err)
+		}
+		if rev, ok := p.Queues[0].Commands[0].Labels[RevisionLabel]; ok {
+			t.Errorf("%s: unexpected %s=%s", state, RevisionLabel, rev)
+		}
+		if p.Metadata.GitInfo != nil {
+			t.Errorf("%s: unexpected git info %+v", state, p.Metadata.GitInfo)
+		}
+	}
+}
+
+// In a repository the plan records the branch, HEAD commit and clean state,
+// read once and matching the images' revision label.
+func TestGenerate_GitInfo(t *testing.T) {
+	repo := examples.Repo(t, examples.Minimal)
+	head := repo.Git("rev-parse", "HEAD")
+	for _, dirty := range []bool{false, true} {
+		if dirty {
+			repo.Append(examples.Dockerfile(examples.Minimal, "app"), "# edit\n")
+		}
+		p, err := NewGenerator(examples.LoadRepo(t, examples.Minimal)).Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := GitInfo{Branch: "feature", Commit: head, IsClean: !dirty}
+		if p.Metadata.GitInfo == nil || *p.Metadata.GitInfo != want {
+			t.Errorf("dirty=%v: git info = %+v, want %+v", dirty, p.Metadata.GitInfo, want)
+		}
+		label := head
+		if dirty {
+			label += "-dirty"
+		}
+		for _, c := range p.Queues[0].Commands {
+			if c.Labels[RevisionLabel] != label {
+				t.Errorf("dirty=%v: %s %s = %q, want %q", dirty, c.ImageName, RevisionLabel, c.Labels[RevisionLabel], label)
+			}
 		}
 	}
 }

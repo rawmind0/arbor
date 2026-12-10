@@ -14,7 +14,6 @@ func TestAllBuildersWithMockMode(t *testing.T) {
 		{"Docker", BuilderDocker},
 		{"Podman", BuilderPodman},
 		{"Buildah", BuilderBuildah},
-		{"Kaniko", BuilderKaniko},
 	}
 
 	opts := BuildOptions{
@@ -42,8 +41,8 @@ func TestAllBuildersWithMockMode(t *testing.T) {
 				t.Fatalf("Failed to get %s builder with mock mode: %v", tc.name, err)
 			}
 
-			// Generate build command (first step)
-			cmd := builder.BuildSteps(opts)[0]
+			// Generate the build command
+			cmd := buildStep(builder.BuildSteps(opts))
 
 			// Verify it's a mock command
 			if cmd[0] != "sh" || cmd[1] != "-c" {
@@ -59,21 +58,21 @@ func TestAllBuildersWithMockMode(t *testing.T) {
 			// Verify builder-specific command structure
 			switch tc.builderName {
 			case BuilderDocker:
-				// Single-arch uses a plain `docker build` (loads locally), not buildx.
-				if !strings.HasPrefix(realCmd, "docker build") || strings.Contains(realCmd, "buildx") {
-					t.Errorf("Expected single-arch docker build (no buildx), got: %s", realCmd)
+				// docker always uses buildx; without push it loads locally.
+				if !strings.HasPrefix(realCmd, "docker buildx build") || !strings.Contains(realCmd, "--load") {
+					t.Errorf("Expected docker buildx build --load, got: %s", realCmd)
 				}
 				if !strings.Contains(realCmd, "--platform linux/amd64") || !strings.Contains(realCmd, "-f Dockerfile.myapp") || !strings.Contains(realCmd, "-t myapp:v1.2.3") {
 					t.Errorf("Missing platform/-f/-t: %s", realCmd)
 				}
 
 			case BuilderPodman:
-				// Single-arch uses a plain `podman build -t`, not a manifest.
+				// podman builds every image into a local manifest list.
 				if !strings.HasPrefix(realCmd, "podman build") {
 					t.Errorf("Expected podman build, got: %s", realCmd)
 				}
-				if !strings.Contains(realCmd, "--platform linux/amd64") || !strings.Contains(realCmd, "-t myapp:v1.2.3") {
-					t.Errorf("Missing platform/-t: %s", realCmd)
+				if !strings.Contains(realCmd, "--platform linux/amd64") || !strings.Contains(realCmd, "--manifest myapp:v1.2.3") {
+					t.Errorf("Missing platform/--manifest: %s", realCmd)
 				}
 
 			case BuilderBuildah:
@@ -84,20 +83,6 @@ func TestAllBuildersWithMockMode(t *testing.T) {
 					t.Error("Missing --platform flag")
 				}
 
-			case BuilderKaniko:
-				if !strings.HasPrefix(realCmd, "/kaniko/executor") {
-					t.Errorf("Expected kaniko command to start with '/kaniko/executor', got: %s", realCmd)
-				}
-				// Kaniko uses different flag names
-				if !strings.Contains(realCmd, "--dockerfile") {
-					t.Error("Missing --dockerfile flag")
-				}
-				if !strings.Contains(realCmd, "--destination") {
-					t.Error("Missing --destination flag")
-				}
-				if !strings.Contains(realCmd, "--context") {
-					t.Error("Missing --context flag")
-				}
 			}
 
 			// Common checks for all builders
@@ -123,7 +108,7 @@ func TestAllBuildersWithMockMode(t *testing.T) {
 
 // TestAllBuildersWithMockErrorMode tests error injection for all builders
 func TestAllBuildersWithMockErrorMode(t *testing.T) {
-	builders := []string{BuilderDocker, BuilderPodman, BuilderBuildah, BuilderKaniko}
+	builders := []string{BuilderDocker, BuilderPodman, BuilderBuildah}
 
 	opts := BuildOptions{
 		ImageTag:       "test:v1.0.0",
@@ -209,7 +194,7 @@ func TestBuilderCommandValidation(t *testing.T) {
 				ExtraArgs: []string{"--squash", "--no-cache"},
 			},
 			checks: []string{
-				"docker build",
+				"docker buildx build",
 				"--platform linux/arm64",
 				"-f docker/Dockerfile.app",
 				"-t app:v1.0.0",
@@ -232,26 +217,7 @@ func TestBuilderCommandValidation(t *testing.T) {
 			checks: []string{
 				"buildah build",
 				"-f Dockerfile",
-				"-t minimal:latest",
-			},
-		},
-		{
-			name:    "Kaniko with context",
-			builder: BuilderKaniko,
-			opts: BuildOptions{
-				ImageTag:       "registry.example.com/app:v2.0.0",
-				DockerfilePath: "Dockerfile.prod",
-				BuildContext:   "dir://workspace",
-				BuildArgs: map[string]string{
-					"ENV": "production",
-				},
-			},
-			checks: []string{
-				"/kaniko/executor",
-				"--dockerfile Dockerfile.prod",
-				"--destination registry.example.com/app:v2.0.0",
-				"--context dir://workspace",
-				"--build-arg ENV=production",
+				"--manifest minimal:latest",
 			},
 		},
 	}
@@ -263,7 +229,7 @@ func TestBuilderCommandValidation(t *testing.T) {
 				t.Fatalf("Failed to get builder: %v", err)
 			}
 
-			cmd := builder.BuildSteps(tc.opts)[0]
+			cmd := buildStep(builder.BuildSteps(tc.opts))
 			realCmd := ExtractRealCommand(cmd[2])
 
 			for _, check := range tc.checks {
@@ -296,11 +262,6 @@ func TestExtractRealCommandWithDifferentFormats(t *testing.T) {
 			name:     "Buildah command",
 			output:   "[DRY-RUN] Would execute: {buildah bud -t test:latest .}",
 			expected: "buildah bud -t test:latest .",
-		},
-		{
-			name:     "Kaniko command",
-			output:   "[DRY-RUN] Would execute: {/kaniko/executor --dockerfile Dockerfile --destination test:v1 --context .}",
-			expected: "/kaniko/executor --dockerfile Dockerfile --destination test:v1 --context .",
 		},
 		{
 			name:     "Command with special characters",

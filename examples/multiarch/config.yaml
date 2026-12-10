@@ -1,11 +1,14 @@
 config:
   builder: docker
   workers: 4
-  # Multi-arch images can't be loaded locally (a manifest list), so the whole
-  # hierarchy is pushed to a registry. Building this for real needs credentials:
+  # The whole hierarchy is pushed to a registry (--push=false keeps it local
+  # instead: docker buildx build --load). Building this for real needs credentials:
   #   REGISTRY_USERNAME=... REGISTRY_PASSWORD=... \
   #     arbor build --config examples/multiarch/config.yaml
   push: true
+  # Every image gets an SBOM attestation per platform, pushed with it
+  # (docker buildx build --sbom=true). docker only.
+  sbom: true
   registry:
     url: registry.example.com
     owner: myorg
@@ -18,7 +21,7 @@ config:
 
 # Same layered model as the hierarchy example, built for multiple architectures.
 # The Go runtime installs the correct toolchain per platform via $TARGETARCH.
-# Each multi-arch image is one multi-platform build that pushes its manifest
+# Each image is one build for all of its platforms that pushes it
 # (docker buildx build --platform linux/amd64,linux/arm64 --push).
 images:
   ubuntu:
@@ -33,9 +36,8 @@ images:
           app:
             version: 1.0.1
       # A vendor agent that only ships amd64 binaries: the image overrides the
-      # global architectures, and its children inherit the override. A
-      # single-arch image is built and loaded locally, then pushed
-      # (docker build --platform linux/amd64, then docker push).
+      # global architectures, and its children inherit the override
+      # (docker buildx build --platform linux/amd64 --push).
       agent:
         version: 1.0.0
         architectures:

@@ -317,8 +317,8 @@ func TestMockBuilderIntegration(t *testing.T) {
 	}
 
 	realCmd := ExtractRealCommand(shellCmd)
-	if !strings.HasPrefix(realCmd, "docker build") || strings.Contains(realCmd, "buildx") {
-		t.Errorf("Expected single-arch docker build command (no buildx), got: %s", realCmd)
+	if !strings.HasPrefix(realCmd, "docker buildx build") {
+		t.Errorf("Expected docker buildx build command, got: %s", realCmd)
 	}
 
 	args := ExtractRealCommandArgs(shellCmd)

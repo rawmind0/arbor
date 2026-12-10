@@ -96,14 +96,9 @@ func (m *MockBuilder) wrapSteps(realSteps [][]string) [][]string {
 	return wrapped
 }
 
-// BuildSteps wraps each real single-arch build step for dry-run.
+// BuildSteps wraps each real build step for dry-run.
 func (m *MockBuilder) BuildSteps(opts BuildOptions) [][]string {
 	return m.wrapSteps(m.RealBuilder.BuildSteps(opts))
-}
-
-// BuildMultiSteps wraps each real multi-arch build step for dry-run.
-func (m *MockBuilder) BuildMultiSteps(opts BuildOptions) [][]string {
-	return m.wrapSteps(m.RealBuilder.BuildMultiSteps(opts))
 }
 
 // LoginCommand wraps the real login command for dry-run.

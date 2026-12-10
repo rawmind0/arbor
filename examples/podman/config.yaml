@@ -1,14 +1,16 @@
 config:
   builder: podman
   workers: 2
-  # Every build or push step may run for up to 15 minutes (default: 300s).
+  # Each image's build, all of its steps, may run for up to 15 minutes
+  # (default: 300s).
   task_timeout: 15m
   # A required bump raises the minor version (1.2.3 -> 1.3.0) instead of the
   # patch version (the default).
   version_increment: minor
-  # With podman, a multi-arch image is built into a local manifest list
-  # (podman build --platform ... --manifest <tag>) and then pushed with
-  # podman manifest push, so the whole hierarchy goes to a registry. Building it
+  # With podman, each image is built into a local manifest list
+  # (podman build --platform ... --manifest <tag> --jobs 2) and then pushed with
+  # podman manifest push --all, so the whole hierarchy goes to a registry
+  # (--push=false keeps it in the local lists instead). Building it
   # for real needs credentials:
   #   REGISTRY_USERNAME=... REGISTRY_PASSWORD=... \
   #     arbor build --config examples/podman/config.yaml

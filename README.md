@@ -11,8 +11,9 @@ A Go-based tool to manage Docker image hierarchies with dependency-aware builds,
 - **Parallel Batch Execution**: Build images in optimized batches respecting dependencies
 - **Change Detection**: Build only changed images and their dependents (Git-based)
 - **Version Management**: Semantic versioning with cascade updates; plan/build refuse inconsistent versions
-- **Builder Support**: Compatible with Docker and Podman
-- **Registry Push**: Tag and push images and multi-architecture manifests
+- **Builder Support**: Docker (buildx), Podman and Buildah
+- **Registry Push**: Push images, single- or multi-arch, to a registry, or keep them local
+- **SBOM Attestations**: Docker builds attach an SBOM to every image and platform (`sbom`)
 - **Execution Plans**: Generate, save, and reuse optimized build plans
 - **Git-Aware**: Automatically adapts features based on git repository availability
 - **Configuration Defaults**: Set command defaults in config file
@@ -121,7 +122,8 @@ arbor plan                      # Show execution plan
 arbor plan --format json        # Output as JSON (also: yaml, graph, commands)
 arbor plan --output plan.yaml   # Save to file
 arbor plan --changed-only       # Only changed images + dependents (requires git)
-arbor plan --push               # Include registry login + tag/push + manifest steps
+arbor plan --push               # Include the registry login; images are pushed instead of loaded
+arbor plan --sbom               # Add an SBOM attestation to every image (docker only)
 arbor plan --skip-version-check # Skip the version consistency check
 arbor plan --dry-run            # Plan with mock commands (no Docker)
 arbor plan --git-status         # Show git repository info
@@ -134,23 +136,50 @@ arbor build                    # Build all images
 arbor build --plan plan.yaml   # Use saved plan
 arbor build --workers 5        # Custom worker count
 arbor build --changed-only     # Only changed images + dependents (requires git)
-arbor build --push             # Tag and push images + multi-arch manifests
+arbor build --push             # Push every image to the registry instead of keeping it local
+arbor build --sbom             # Add an SBOM attestation to every image (docker only)
 arbor build --skip-version-check # Skip the version consistency check
 arbor build --dry-run          # Simulate builds with mock tasks
 ```
 
 > Pushing requires a registry owner (`config.registry.owner`); credentials come
-> from `REGISTRY_USERNAME` / `REGISTRY_PASSWORD`. Multi-architecture images are
-> only valid with `--push` (a manifest list can't be loaded locally).
+> from `REGISTRY_USERNAME` / `REGISTRY_PASSWORD`.
+
+#### SBOM attestations (docker)
+With `sbom: true` (or `--sbom`) every docker build adds `--sbom=true`: BuildKit
+scans each platform's image and attaches the SBOM to it as an attestation,
+pushed with the image (read it with `docker buildx imagetools inspect <tag>
+--format '{{json .SBOM}}'`). podman and buildah have no attestations, so `sbom`
+with them fails at load.
+
+#### How each image is built
+Every image, single- or multi-arch, is built for all of its architectures at
+once. Without push it stays in the local image store, where its children find
+it; with push it goes to the registry before its children build.
+
+| builder | without push | with push |
+|---|---|---|
+| docker | `docker buildx build --platform … -t <tag> --load` | `docker buildx build --platform … -t <tag> --push` |
+| podman / buildah | `<builder> manifest rm <tag>` (ignored if missing), then `<builder> build --platform … --manifest <tag>` | the same, then `<builder> manifest push --all <tag> docker://<tag>` |
+
+- docker without push: children resolve `FROM` from the local image store, so
+  use the default `docker` buildx driver (a `docker-container` builder doesn't
+  read it). Loading a multi-arch image or an SBOM needs the containerd image
+  store (the default since Docker 29): `build` checks it before starting and
+  fails if the daemon uses the classic store.
+- podman / buildah keep each image in a local manifest list named after its tag;
+  the old list is dropped first, since a rebuild would otherwise add a second
+  image per platform to it. A multi-arch build gets `--jobs <platforms>` so the
+  platforms build in parallel (the default is one at a time).
 
 ## Configuration Reference
 
 ### Global Configuration
 ```yaml
 config:
-  builder: docker              # docker, podman, buildah or kaniko (default: docker)
+  builder: docker              # docker, podman or buildah (default: docker)
   workers: 3                   # Parallel build workers (default: 2)
-  task_timeout: 10m            # Time limit for each build/push step (default: 300s)
+  task_timeout: 10m            # Time limit for each image's build, all its steps (default: 300s)
   architectures:               # Default architectures (default: build platform)
     - linux/amd64
     - linux/arm64
@@ -161,7 +190,8 @@ config:
   registry:                    # Image namespace + push target
     url: registry.example.com  # Registry host (optional; omit for Docker Hub)
     owner: myorg               # Owner/namespace, used in every image tag (default: library)
-  push: false                  # Push images + multi-arch manifests (default: false)
+  push: false                  # Push images to the registry (default: false: keep them local)
+  sbom: false                  # SBOM attestation per image and platform (docker only; default: false)
 
   # Command defaults (all optional; a CLI flag overrides the matching value)
   skip_version_check: false    # plan/build: skip the version check (default: false)
@@ -206,7 +236,7 @@ arbor plan --output build-plan.yaml
 
 # View plan in different formats
 arbor plan --format graph    # Dependency graph
-arbor plan --format commands # Raw docker commands
+arbor plan --format commands # The builder's commands as a shell script
 
 # Reuse saved plan for consistent builds
 arbor build --plan build-plan.yaml
@@ -264,8 +294,12 @@ COPY --from=build /app /usr/local/bin/app
 
 `validate`, `plan` and `build` reject Dockerfiles that break these rules, with
 one error per image. Configured `args` and `labels` are passed as `--build-arg`
-and `--label`; a Dockerfile still declares `ARG NAME` (after `FROM`) to use an
-arg, and the same goes for the platform args (`TARGETOS`, `TARGETARCH`, ...).
+and `--label`. arbor also labels every image with `image.name`,
+`image.version`, `image.parent` (children) and, inside a git repository,
+`org.opencontainers.image.revision` (the commit it is built from, with `-dirty`
+when the working tree has uncommitted changes). A Dockerfile still declares
+`ARG NAME` (after `FROM`) to use an arg, and the same goes for the platform
+args (`TARGETOS`, `TARGETARCH`, ...).
 Environment variables are plain `ENV` instructions in the Dockerfile.
 
 Because nothing is generated, the same files build without arbor:
@@ -382,7 +416,7 @@ When not in a git repository:
 
 ### Prerequisites
 - Go 1.26+
-- Docker or Podman (to build the examples for real)
+- Docker (with buildx), Podman or Buildah (to build the examples for real)
 - Make
 
 ### Building
@@ -420,8 +454,9 @@ its own `config.yaml` and `src/` Dockerfiles:
   multi-stage build, images in their own folder (`dockerfile: api/Dockerfile`)
   and a file shared in a folder with several Dockerfiles
 - **`multiarch/`** — a multi-architecture build with `push` to a registry (docker
-  buildx), plus an amd64-only image whose child inherits the override
-- **`podman/`** — multi-arch with podman (`--manifest` + `manifest push`),
+  buildx) and SBOM attestations (`sbom: true`), plus an amd64-only image whose
+  child inherits the override
+- **`podman/`** — multi-arch with podman (`--manifest` + `manifest push --all`),
   `task_timeout`, `version_increment: minor`, a `v`-prefixed version and an
   app in its own folder
 - **`multisource/`** — images composed from multiple source files via `--sources`

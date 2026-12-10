@@ -118,7 +118,7 @@ func TestLoadConfig_Empty(t *testing.T) {
 }
 
 // The builder check run by build: mock modes (--dry-run) never probe a real
-// daemon; an unsupported builder is an error.
+// daemon. An unsupported builder (kaniko was removed) fails at load.
 func TestValidateBuilder(t *testing.T) {
 	for _, mode := range []builder.BuilderMode{builder.ModeMock, builder.ModeMockError} {
 		cfg, err := config.LoadConfig(examples.Config(examples.Minimal),
@@ -131,8 +131,27 @@ func TestValidateBuilder(t *testing.T) {
 		}
 	}
 
-	cfg := examples.Files(t, map[string]string{"config.yaml": "config:\n  builder: nonexistent\n"})
-	if err := cfg.ValidateBuilder(); err == nil {
-		t.Error("unsupported builder: ValidateBuilder() = nil, want an error")
+	for _, name := range []string{"nonexistent", "kaniko"} {
+		examples.Write(t, map[string]string{"config.yaml": "config:\n  builder: " + name + "\n"})
+		_, err := config.LoadConfig("config.yaml", nil)
+		if err == nil || !strings.Contains(err.Error(), "unsupported builder") {
+			t.Errorf("builder %s: LoadConfig() error = %v, want unsupported builder", name, err)
+		}
+	}
+}
+
+// SBOM attestations only exist with docker: sbom with podman or buildah fails at
+// load; with docker (the multiarch example sets it) it loads.
+func TestValidateSBOM(t *testing.T) {
+	cfg := examples.Load(t, examples.MultiArch)
+	if !cfg.Config.SBOM {
+		t.Error("multiarch example: sbom = false, want true")
+	}
+	for _, name := range []string{builder.BuilderPodman, builder.BuilderBuildah} {
+		examples.Write(t, map[string]string{"config.yaml": "config:\n  builder: " + name + "\n  sbom: true\n"})
+		_, err := config.LoadConfig("config.yaml", nil)
+		if err == nil || !strings.Contains(err.Error(), "sbom is only supported with the docker builder") {
+			t.Errorf("builder %s: LoadConfig() error = %v, want sbom docker-only", name, err)
+		}
 	}
 }

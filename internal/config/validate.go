@@ -3,19 +3,14 @@ package config
 import (
 	"fmt"
 
-	"github.com/rs/zerolog/log"
-
 	"github.com/rawmind0/arbor/internal/builder"
 )
 
 // ValidateBuild runs the buildability checks shared by validate, plan and build:
 // every Dockerfile follows the BASE contract (see ValidateDockerfiles) and, when
 // push is on, the registry must be usable. Unlike Validate it reads the
-// Dockerfiles from disk. It deliberately does NOT enforce the
-// multi-arch-requires-push rule (see ValidateMultiArchPush) — that is a
-// build-only concern, so `plan` remains a preview that succeeds even for an
-// unbuildable multi-arch/no-push config. Builder availability is likewise a
-// separate, build-only concern (see ValidateBuilder).
+// Dockerfiles from disk. Builder availability is a separate, build-only
+// concern (see ValidateBuilder).
 func (c *Config) ValidateBuild() error {
 	if err := c.ValidateDockerfiles(); err != nil {
 		return fmt.Errorf("invalid Dockerfiles:\n%w", err)
@@ -39,35 +34,10 @@ func (c *Config) ValidateBuilder() error {
 }
 
 // ValidatePush checks the config can push. owner is required (it defaults to
-// "library" at load time, so this is a defensive guard). Multi-arch with kaniko
-// is unsupported (single-arch only) — warn, don't fail.
+// "library" at load time, so this is a defensive guard).
 func (c *Config) ValidatePush() error {
 	if c.Config.Registry.Owner == "" {
 		return fmt.Errorf("push requires config.registry.owner to be set")
-	}
-	if c.Config.Builder == builder.BuilderKaniko && len(c.Config.Architectures) > 1 {
-		log.Warn().Msg("kaniko is single-arch: multi-arch manifests will not be created")
-	}
-	return nil
-}
-
-// ValidateMultiArchPush fails when an image targets more than one architecture
-// but push is disabled. A multi-platform build produces a manifest list that
-// cannot be loaded into the local image store, so the next hierarchy level
-// cannot resolve its `FROM` locally — it must come from a registry. This is
-// enforced only by the build command (plan is a preview).
-func (c *Config) ValidateMultiArchPush() error {
-	if c.Config.Push {
-		return nil
-	}
-	for _, img := range c.allImages() {
-		if len(img.Architectures) > 1 {
-			return fmt.Errorf(
-				"multi-arch image %q (%d architectures) requires push: enable config.push "+
-					"(or pass --push) so children can resolve FROM from the registry, or "+
-					"reduce it to a single architecture",
-				img.Name, len(img.Architectures))
-		}
 	}
 	return nil
 }

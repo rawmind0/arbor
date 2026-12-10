@@ -2,6 +2,7 @@ package plan
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -160,6 +161,40 @@ func TestBuildPlan_SaveToFileRoundTrip(t *testing.T) {
 			}
 			if loaded.GetTotalCommands() != plan.GetTotalCommands() {
 				t.Errorf("Command count mismatch: got %d, want %d", loaded.GetTotalCommands(), plan.GetTotalCommands())
+			}
+		})
+	}
+}
+
+// Without push, docker loads images locally, and only the containerd image
+// store holds several platforms of one image or an SBOM attestation: the plan
+// says when it needs that store.
+func TestLocalLoadNeed(t *testing.T) {
+	tests := []struct {
+		name    string
+		example string
+		push    bool
+		sbom    bool
+		want    string
+	}{
+		{"single-arch loaded", examples.Minimal, false, false, ""},
+		{"multi-arch pushed", examples.MultiArch, true, false, ""},
+		{"sbom pushed", examples.MultiArch, true, true, ""},
+		{"multi-arch loaded", examples.MultiArch, false, false, "loading multi-platform image registry.example.com/myorg/"},
+		{"sbom loaded", examples.Minimal, false, true, "loading SBOM attestations"},
+		{"podman loads its own lists", examples.Podman, false, false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := examples.Load(t, tt.example)
+			cfg.Config.Push, cfg.Config.SBOM = tt.push, tt.sbom
+			p, err := NewGenerator(cfg).Generate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := p.LocalLoadNeed()
+			if (tt.want == "") != (got == "") || !strings.HasPrefix(got, tt.want) {
+				t.Errorf("LocalLoadNeed() = %q, want %q", got, tt.want)
 			}
 		})
 	}

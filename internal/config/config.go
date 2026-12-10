@@ -70,7 +70,8 @@ type ConfigSection struct {
 	SkipVersionCheck bool   `yaml:"skip_version_check,omitempty"` // plan/build: skip the version check
 	ChangedOnly      bool   `yaml:"changed_only,omitempty"`
 	BaseRef          string `yaml:"base_ref,omitempty"` // Git ref changes are measured from (default: master, then main)
-	Push             bool   `yaml:"push,omitempty"`     // Push images + manifests to the registry
+	Push             bool   `yaml:"push,omitempty"`     // Push images to the registry (else keep them local)
+	SBOM             bool   `yaml:"sbom,omitempty"`     // Attach an SBOM attestation to every image (docker only)
 
 	// Version validation settings
 	VersionIncrement string `yaml:"version_increment,omitempty"` // "patch" (default) or "minor"
@@ -185,6 +186,13 @@ func checkRemovedSettings(file string, data []byte) error {
 func (c *Config) Validate() error {
 	if c.Config.Builder == "" {
 		c.Config.Builder = builder.BuilderDocker
+	}
+	if !builder.IsBuilderSupported(c.Config.Builder) {
+		return fmt.Errorf("unsupported builder %q (supported: %s, %s, %s)", c.Config.Builder,
+			builder.BuilderDocker, builder.BuilderPodman, builder.BuilderBuildah)
+	}
+	if c.Config.SBOM && c.Config.Builder != builder.BuilderDocker {
+		return fmt.Errorf("sbom is only supported with the docker builder (builder: %s)", c.Config.Builder)
 	}
 	if c.Config.Workers == 0 {
 		c.Config.Workers = 2

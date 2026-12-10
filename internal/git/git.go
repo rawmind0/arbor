@@ -281,6 +281,12 @@ func (c *Client) GetCurrentBranch() (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+// HeadCommit returns the full hash of the commit checked out (HEAD), or an
+// error outside a git repository or in one without commits.
+func (c *Client) HeadCommit() (string, error) {
+	return c.revParse("HEAD")
+}
+
 // IsCleanWorkingTree checks if the working tree is clean (no uncommitted changes)
 func (c *Client) IsCleanWorkingTree() (bool, error) {
 	if !c.IsGitRepo() {

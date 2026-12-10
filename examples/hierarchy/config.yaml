@@ -5,7 +5,8 @@ config:
     - linux/amd64
   dockerfiles: examples/hierarchy/src
   # Owner namespaces every image tag (acme/ubuntu:..., acme/nodejs:...), locally
-  # and when pushed. Single-arch images build and load locally without a push.
+  # and when pushed. Without push every image is loaded into the local image
+  # store (docker buildx build --load), where its children find it.
   registry:
     owner: acme
   labels:

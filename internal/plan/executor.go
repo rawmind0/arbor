@@ -122,8 +122,8 @@ func (e *Executor) executeTask(ctx context.Context, task Task) {
 		StartTime: time.Now(),
 	}
 
-	// A pushing task carries an ordered sequence (build, push per arch, manifest);
-	// otherwise it is the single build command.
+	// A task runs its ordered steps (build and, with push, push); a plan
+	// without steps falls back to the single command.
 	steps := task.Command.Steps
 	if len(steps) == 0 {
 		steps = [][]string{task.Command.Command}

@@ -165,12 +165,26 @@ func TestValidate_Errors(t *testing.T) {
 	mustFail(t, `image "app" (src/Dockerfile.app): first instruction must be `+"`ARG BASE`", "validate", "--config", "config.yaml")
 }
 
-// plan builds each Dockerfile in place with BASE set to the parent's tag.
+// plan builds each Dockerfile in place with BASE set to the parent's tag, and
+// labels every image with the commit it is built from (-dirty once the working
+// tree has uncommitted changes).
 func TestPlan_Commands(t *testing.T) {
-	examples.Repo(t, examples.Minimal)
-	contains(t, mustRun(t, "plan", "--config", minimal, "--format", "commands"),
-		"-t library/base:1.0.1 -f examples/minimal/src/Dockerfile.base --build-arg BASE=alpine:3.18",
-		"-t library/app:1.0.1 -f examples/minimal/src/Dockerfile.app --build-arg BASE=library/base:1.0.1")
+	repo := examples.Repo(t, examples.Minimal)
+	out := mustRun(t, "plan", "--config", minimal, "--format", "commands")
+	contains(t, out,
+		"-t library/base:1.0.1 --load -f examples/minimal/src/Dockerfile.base --build-arg BASE=alpine:3.18",
+		"-t library/app:1.0.1 --load -f examples/minimal/src/Dockerfile.app --build-arg BASE=library/base:1.0.1")
+	revision := "--label org.opencontainers.image.revision=" + repo.Git("rev-parse", "HEAD")
+	if n := strings.Count(out, revision+" "); n != 2 {
+		t.Errorf("want %q on both images, found %d times:\n%s", revision, n, out)
+	}
+	excludes(t, out, "build.date")
+
+	repo.Append(examples.Dockerfile(examples.Minimal, "app"), "# edit\n")
+	out = mustRun(t, "plan", "--config", minimal, "--format", "commands", "--skip-version-check")
+	if n := strings.Count(out, revision+"-dirty "); n != 2 {
+		t.Errorf("want %q on both images, found %d times:\n%s", revision+"-dirty", n, out)
+	}
 }
 
 // plan refuses a missing bump (without the usage text) unless the check is
@@ -207,12 +221,25 @@ func TestPlan_Sources(t *testing.T) {
 	excludes(t, mustRun(t, "plan", "--config", multiSource, "--format", "commands"), "-t library/api:")
 }
 
-// --push=false overrides the file's push: true; plan adds the push steps only
-// with push.
+// --push=false overrides the file's push: true: images are loaded locally
+// instead of pushed, and the plan has no registry login.
 func TestPlan_Push(t *testing.T) {
 	examples.Repo(t, examples.MultiArch)
-	contains(t, mustRun(t, "plan", "--config", multiArch, "--format", "commands"), "--push")
-	excludes(t, mustRun(t, "plan", "--config", multiArch, "--format", "commands", "--push=false"), "--push")
+	contains(t, mustRun(t, "plan", "--config", multiArch, "--format", "commands"), "--push", "docker login")
+	out := mustRun(t, "plan", "--config", multiArch, "--format", "commands", "--push=false")
+	contains(t, out, "--load")
+	excludes(t, out, "--push", "docker login")
+}
+
+// --sbom (or sbom: true) adds an SBOM attestation to docker builds; with
+// podman/buildah it is rejected.
+func TestPlan_SBOM(t *testing.T) {
+	examples.Repo(t, examples.Minimal, examples.MultiArch, examples.Podman)
+	contains(t, mustRun(t, "plan", "--config", multiArch, "--format", "commands"), "--push --sbom=true")
+	excludes(t, mustRun(t, "plan", "--config", multiArch, "--format", "commands", "--sbom=false"), "--sbom")
+	contains(t, mustRun(t, "plan", "--config", minimal, "--format", "commands", "--sbom"), "--load --sbom=true")
+	mustFail(t, "sbom is only supported with the docker builder (builder: podman)",
+		"plan", "--config", filepath.Join("examples", examples.Podman, "config.yaml"), "--sbom")
 }
 
 // A saved plan (YAML or JSON from the extension) is what build --plan runs.
@@ -229,9 +256,9 @@ func TestPlan_OutputAndBuildFromPlan(t *testing.T) {
 func TestBuild_DryRun(t *testing.T) {
 	examples.Repo(t, examples.Minimal, examples.MultiArch)
 	contains(t, mustRun(t, "build", "--config", minimal, "--dry-run"), "All 2 images built successfully")
-	// A multi-arch image can only be built to push.
-	mustFail(t, `multi-arch image "ubuntu" (2 architectures) requires push`,
-		"build", "--config", multiArch, "--dry-run", "--push=false")
+	// Multi-arch images build without push too (kept in the local image store).
+	contains(t, mustRun(t, "build", "--config", multiArch, "--dry-run", "--push=false"),
+		"All 5 images built successfully")
 }
 
 // A wrong flag shows the usage; a failing command only its error.
