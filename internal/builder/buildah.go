@@ -24,16 +24,16 @@ func NewBuildah(executable string) *Buildah {
 // platform locally, and with opts.Push pushes the list and its images.
 //
 // The steps are:
-//  1. Remove a previous local list of the same tag, if any. --manifest adds to
-//     an existing list and only skips an image already in it, so rebuilding a
-//     tag after a change (or at another commit: the revision label) would leave
-//     the old image in the list next to the new one.
+//  1. Remove a previous local list of the same tag, if any (IgnoreError: there
+//     may be none). --manifest adds to an existing list and only skips an
+//     image already in it, so rebuilding a tag after a change (or at another
+//     commit: the revision label) would leave the old image in the list next
+//     to the new one.
 //  2. Build with --manifest. Platforms share one --jobs pool (default 1, i.e.
 //     one platform at a time), so a multi-arch build gets one job per platform.
 //  3. With opts.Push, `manifest push --all` to the same tag.
-func (b *Buildah) BuildSteps(opts BuildOptions) [][]string {
-	clean := []string{"sh", "-c",
-		fmt.Sprintf("%s manifest rm %s >/dev/null 2>&1 || true", b.executable, opts.ImageTag)}
+func (b *Buildah) BuildSteps(opts BuildOptions) []Step {
+	clean := Step{Args: []string{b.executable, "manifest", "rm", opts.ImageTag}, IgnoreError: true}
 
 	build := NewCommandBuilder(b.executable, "build")
 	build.AddParamValue("--platform", strings.Join(opts.Platforms, ","))
@@ -41,40 +41,33 @@ func (b *Buildah) BuildSteps(opts BuildOptions) [][]string {
 	if len(opts.Platforms) > 1 {
 		build.AddParamValue("--jobs", strconv.Itoa(len(opts.Platforms)))
 	}
-	steps := [][]string{clean, addCommon(build, opts)}
+	steps := []Step{clean, {Args: addCommon(build, opts)}}
 
 	if opts.Push {
-		steps = append(steps, NewCommandBuilder(b.executable, "manifest").
-			AddParam("push").AddParam("--all").AddParam(opts.ImageTag).AddParam("docker://"+opts.ImageTag).Build())
+		steps = append(steps, Step{Args: []string{b.executable, "manifest", "push", "--all", opts.ImageTag, "docker://" + opts.ImageTag}})
 	}
 	return steps
 }
 
-// LoginCommand authenticates to the registry using REGISTRY_USERNAME /
-// REGISTRY_PASSWORD (password via stdin).
-func (b *Buildah) LoginCommand(url string) []string {
+// AvailableSteps checks tag as a local manifest list (what BuildSteps builds),
+// then in the registry (the docker:// transport).
+func (b *Buildah) AvailableSteps(tag string) []Step {
+	local := Step{Args: []string{b.executable, "manifest", "inspect", tag}}
+	if b.executable == BuilderPodman {
+		local = Step{Args: []string{BuilderPodman, "manifest", "exists", tag}}
+	}
+	return []Step{local, {Args: []string{b.executable, "manifest", "inspect", "docker://" + tag}}}
+}
+
+// LoginCommand logs the executable in to url (see loginCommand).
+func (b *Buildah) LoginCommand(url string) Step {
 	return loginCommand(b.executable, url)
 }
 
-// IsAvailable checks if the executable is available
-func (b *Buildah) IsAvailable() bool {
-	return exec.Command(b.executable, "--version").Run() == nil
-}
-
-// Validate checks if the builder is properly configured
+// Validate checks that the executable is available.
 func (b *Buildah) Validate() error {
-	if !b.IsAvailable() {
+	if exec.Command(b.executable, "--version").Run() != nil {
 		return fmt.Errorf("%s is not available in PATH", b.executable)
 	}
 	return nil
-}
-
-// Name returns the builder name
-func (b *Buildah) Name() string {
-	return b.executable
-}
-
-// Version returns the builder version
-func (b *Buildah) Version() (string, error) {
-	return execVersion(b.executable)
 }

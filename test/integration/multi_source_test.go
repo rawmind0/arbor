@@ -2,6 +2,7 @@ package integration
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rawmind0/arbor/internal/config"
@@ -55,7 +56,7 @@ func writeAndLoad(t *testing.T, files map[string]string) (*config.Config, error)
 // The --sources glob may match the config file itself; it is not loaded twice.
 func TestSources_ConfigFileExcluded(t *testing.T) {
 	cfg := examples.Files(t, map[string]string{
-		"config.yaml":     "images:\n  main:\n    version: 1.0.0\n    base_image: ubuntu:22.04\n",
+		"config.yaml":     "config:\n  registry:\n    owner: test\nimages:\n  main:\n    version: 1.0.0\n    base_image: ubuntu:22.04\n",
 		"additional.yaml": "images:\n  extra:\n    version: 1.0.0\n    base_image: alpine:3.18\n",
 	})
 	if got := cfg.SourceIDs(); len(got) != 2 || got[0] != "main" || got[1] != "additional" {
@@ -65,7 +66,7 @@ func TestSources_ConfigFileExcluded(t *testing.T) {
 
 func TestSources_EmptyFileSkipped(t *testing.T) {
 	cfg := examples.Files(t, map[string]string{
-		"config.yaml": "images:\n  base:\n    version: 1.0.0\n    base_image: ubuntu:22.04\n",
+		"config.yaml": "config:\n  registry:\n    owner: test\nimages:\n  base:\n    version: 1.0.0\n    base_image: ubuntu:22.04\n",
 		"empty.yaml":  "# This source has no images\nimages:\n",
 	})
 	if got := cfg.SourceIDs(); len(got) != 1 || got[0] != "main" {
@@ -75,7 +76,7 @@ func TestSources_EmptyFileSkipped(t *testing.T) {
 
 func TestSources_InvalidFile(t *testing.T) {
 	_, err := writeAndLoad(t, map[string]string{
-		"config.yaml":  "images:\n  base:\n    version: 1.0.0\n",
+		"config.yaml":  "config:\n  registry:\n    owner: test\nimages:\n  base:\n    version: 1.0.0\n",
 		"invalid.yaml": "images:\n  broken:\n    version: [this is not valid\n",
 	})
 	if err == nil {
@@ -87,7 +88,7 @@ func TestSources_InvalidFile(t *testing.T) {
 // image's own list when set, else the parent's, else the global ones.
 func TestSources_ArchitectureInheritance(t *testing.T) {
 	cfg := examples.Files(t, map[string]string{
-		"config.yaml": "config:\n  architectures: [linux/amd64]\n" +
+		"config.yaml": "config:\n  registry:\n    owner: test\n  architectures: [linux/amd64]\n" +
 			"images:\n  web:\n    version: 1.0.0\n    images:\n      site:\n        version: 1.0.0\n",
 		"services.yaml": "images:\n" +
 			"  api-base:\n    version: 1.0.0\n    architectures: [linux/arm64]\n" +
@@ -96,8 +97,8 @@ func TestSources_ArchitectureInheritance(t *testing.T) {
 			"  tools:\n    version: 1.0.0\n",
 	})
 	want := map[string]string{
-		"web": "linux/amd64", "site": "linux/amd64", // main: global
-		"api-base": "linux/arm64", "api": "linux/arm64", "api-job": "linux/arm64", // own, inherited
+		"web": "linux/amd64", "web_site": "linux/amd64", // main: global
+		"api-base": "linux/arm64", "api-base_api": "linux/arm64", "api-base_api_api-job": "linux/arm64", // own, inherited
 		"tools": "linux/amd64", // source root without its own: global
 	}
 	for _, id := range cfg.SourceIDs() {
@@ -112,7 +113,7 @@ func TestSources_ArchitectureInheritance(t *testing.T) {
 // The same image name may be used in two sources: each source plans its own.
 func TestSources_SameImageNameInTwoSources(t *testing.T) {
 	cfg := examples.Files(t, map[string]string{
-		"config.yaml":        "images:\n  app:\n    version: 1.0.0\n    base_image: alpine:3.18\n",
+		"config.yaml":        "config:\n  registry:\n    owner: test\nimages:\n  app:\n    version: 1.0.0\n    base_image: alpine:3.18\n",
 		"other.yaml":         "images:\n  app:\n    version: 2.0.0\n    base_image: alpine:3.19\n",
 		"src/Dockerfile.app": "ARG BASE\nFROM ${BASE}\n",
 	})
@@ -128,8 +129,8 @@ func TestSources_SameImageNameInTwoSources(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		"main":  "library/app:1.0.0 BASE=alpine:3.18",
-		"other": "library/app:2.0.0 BASE=alpine:3.19",
+		"main":  "test/app:1.0.0 BASE=alpine:3.18",
+		"other": "test/app:2.0.0 BASE=alpine:3.19",
 	}
 	for id, w := range want {
 		if got[id] != w {
@@ -151,4 +152,21 @@ func keys(images map[string]*config.ImageConfig) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// Two sources may not build the same tag: one would overwrite the other.
+func TestSources_SameTagInTwoSources(t *testing.T) {
+	examples.Write(t, map[string]string{
+		"config.yaml":        "config:\n  registry:\n    owner: test\nimages:\n  app:\n    version: 1.0.0\n    base_image: alpine:3.18\n",
+		"other.yaml":         "images:\n  app:\n    version: 1.0.0\n    base_image: alpine:3.19\n",
+		"src/Dockerfile.app": "ARG BASE\nFROM ${BASE}\n",
+	})
+	cfg, err := config.LoadConfig("config.yaml", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cfg.LoadAdditionalImages("config.yaml", []string{"other.yaml"})
+	if err == nil || !strings.Contains(err.Error(), `config.yaml: image "app" and other.yaml: image "app" both build test/app:1.0.0`) {
+		t.Fatalf("expected a tag collision error, got %v", err)
+	}
 }

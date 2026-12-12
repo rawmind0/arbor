@@ -83,8 +83,11 @@ func (c *Client) MergeBase(ref string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// ChangedSince returns the point changes are measured from, plus every tracked
-// file changed from it to the working tree.
+// ChangedSince returns the point changes are measured from, plus every file
+// changed from it to the working tree (untracked, not ignored files included),
+// relative to the client's working directory: a file outside it starts with
+// "../". arbor's own paths (config, Dockerfiles) are relative to the working
+// directory too, so the two compare however deep in the repository it runs.
 //
 // On a branch (HEAD has commits that baseRef does not) that point is the merge
 // base of baseRef and HEAD, so every commit on the branch plus uncommitted
@@ -125,7 +128,43 @@ func (c *Client) ChangedSince(baseRef string) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	return base, append(splitLines(output), untracked...), nil
+	files, err := c.relativeToWorkDir(append(splitLines(output), untracked...))
+	if err != nil {
+		return "", nil, err
+	}
+	return base, files, nil
+}
+
+// relativeToWorkDir turns repository-relative paths (as git diff --name-only
+// and ls-files --full-name print them) into slash-separated paths relative to
+// the client's working directory.
+func (c *Client) relativeToWorkDir(paths []string) ([]string, error) {
+	top, err := c.GetWorkingDirectory()
+	if err != nil {
+		return nil, err
+	}
+	// Both sides through EvalSymlinks: git prints the resolved top-level
+	// (e.g. /private/tmp/... on macOS) while the working directory may be
+	// reached through a symlink (/tmp/...).
+	if resolved, err := filepath.EvalSymlinks(top); err == nil {
+		top = resolved
+	}
+	wd, err := filepath.Abs(c.workDir)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(wd); err == nil {
+		wd = resolved
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		rel, err := filepath.Rel(wd, filepath.Join(top, filepath.FromSlash(p)))
+		if err != nil {
+			return nil, fmt.Errorf("path %s relative to %s: %w", p, wd, err)
+		}
+		out = append(out, filepath.ToSlash(rel))
+	}
+	return out, nil
 }
 
 // untrackedFiles returns the files that are not tracked and not ignored, with
@@ -172,12 +211,6 @@ func (c *Client) revParse(rev string) (string, error) {
 		return "", fmt.Errorf("unknown revision %q", rev)
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-// GetChangedFiles returns the files changed since the base (see ChangedSince).
-func (c *Client) GetChangedFiles(baseRef string) ([]string, error) {
-	_, files, err := c.ChangedSince(baseRef)
-	return files, err
 }
 
 // ShowFile returns the content of path (relative to the client's working
@@ -249,7 +282,7 @@ func (c *Client) GetUncommittedFiles() ([]string, error) {
 	return append(splitLines(output), untracked...), nil
 }
 
-// GetWorkingDirectory returns the git working directory
+// GetWorkingDirectory returns the top-level directory of the repository
 func (c *Client) GetWorkingDirectory() (string, error) {
 	if !c.IsGitRepo() {
 		return "", fmt.Errorf("not in a git repository")

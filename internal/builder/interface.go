@@ -6,27 +6,37 @@ import (
 	"slices"
 )
 
-// Builder defines the interface for container image builders
+// Builder turns one image's build options into the commands that build it.
 type Builder interface {
-	// BuildSteps returns the command sequence that builds every platform of
-	// one image (one or many) under opts.ImageTag. Without opts.Push the result
-	// stays in the local image store, so a child's `FROM name:version` resolves
-	// locally; with opts.Push it is pushed to the registry. Each builder encodes
-	// its own mechanism (docker buildx --load/--push; buildah/podman --manifest +
-	// manifest push).
-	BuildSteps(opts BuildOptions) [][]string
+	// BuildSteps returns the steps that build every platform of one image
+	// (one or many) under opts.ImageTag. Without opts.Push the result stays
+	// in the local image store, so a child's `FROM name:version` resolves
+	// locally; with opts.Push it is pushed to the registry. Each builder
+	// encodes its own mechanism (docker buildx --load/--push; buildah/podman
+	// --manifest + manifest push).
+	BuildSteps(opts BuildOptions) []Step
 
-	// LoginCommand authenticates to the registry url, reading credentials from
-	// the REGISTRY_USERNAME / REGISTRY_PASSWORD environment variables.
-	LoginCommand(url string) []string
+	// LoginCommand logs in to the registry url with the REGISTRY_USERNAME /
+	// REGISTRY_PASSWORD environment variables, or keeps the credentials
+	// already configured when REGISTRY_USERNAME is not set.
+	LoginCommand(url string) Step
 
-	// Validation
-	IsAvailable() bool
+	// AvailableSteps return the checks that tag can be used as a parent: it
+	// is available when one of them succeeds (the local image store first,
+	// then the registry).
+	AvailableSteps(tag string) []Step
+
+	// Validate checks that the builder can run here.
 	Validate() error
+}
 
-	// Info
-	Name() string
-	Version() (string, error)
+// Step is one command of a build: its arguments (executable first).
+type Step struct {
+	Args []string `json:"args" yaml:"args"`
+	// IgnoreError marks a step whose failure is expected and harmless (e.g.
+	// removing a local manifest list that may not exist): it does not fail
+	// the build, and its output is dropped when it fails.
+	IgnoreError bool `json:"ignore_error,omitempty" yaml:"ignore_error,omitempty"`
 }
 
 // BuildOptions contains all options for a multi-platform image build.
@@ -39,7 +49,6 @@ type BuildOptions struct {
 	SBOM           bool     // attach an SBOM attestation (docker only)
 	BuildArgs      map[string]string
 	Labels         map[string]string
-	ExtraArgs      []string // For additional parameters
 }
 
 // CommandBuilder helps construct commands with flexibility
@@ -60,17 +69,11 @@ func (c *CommandBuilder) AddParam(param string) *CommandBuilder {
 	return c
 }
 
-// AddParamValue adds a parameter with its value
+// AddParamValue adds a parameter with its value, unless the value is empty.
 func (c *CommandBuilder) AddParamValue(param, value string) *CommandBuilder {
 	if value != "" {
 		c.args = append(c.args, param, value)
 	}
-	return c
-}
-
-// AddParamFormat adds a parameter with formatted value
-func (c *CommandBuilder) AddParamFormat(param, format string, value interface{}) *CommandBuilder {
-	c.args = append(c.args, param, fmt.Sprintf(format, value))
 	return c
 }
 
@@ -88,12 +91,6 @@ func (c *CommandBuilder) AddMap(param string, values map[string]string) *Command
 	for _, k := range slices.Sorted(maps.Keys(values)) {
 		c.args = append(c.args, param, fmt.Sprintf("%s=%s", k, values[k]))
 	}
-	return c
-}
-
-// AddExtra adds extra arguments
-func (c *CommandBuilder) AddExtra(extra []string) *CommandBuilder {
-	c.args = append(c.args, extra...)
 	return c
 }
 

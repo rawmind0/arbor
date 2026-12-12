@@ -207,7 +207,7 @@ func checkBase(instrs []instruction, injected bool) error {
 func (c *Config) ValidateDockerfiles() error {
 	var errs []error
 	for _, img := range c.allImages() {
-		path := img.GetDockerfilePath(c.Config.Dockerfiles)
+		path := img.GetDockerfilePath(c.DockerfilesDir())
 		instrs, err := parseDockerfile(path)
 		if err == nil {
 			injected := img.Parent != "" || img.BaseImage != ""

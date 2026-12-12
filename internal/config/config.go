@@ -1,14 +1,18 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -18,14 +22,16 @@ import (
 	"github.com/rawmind0/arbor/internal/git"
 )
 
-// DefaultPlatform is set at build time via ldflags
-var DefaultPlatform = "linux/amd64"
+// DefaultPlatform is the architecture images are built for when neither the
+// config nor the image sets one: Linux on the CPU arbor runs on (images are
+// Linux images on every OS; on a Mac, Docker runs them in a Linux VM of the
+// Mac's architecture), so builds are native instead of emulated.
+var DefaultPlatform = "linux/" + runtime.GOARCH
 
-// DefaultOwner is the owner/namespace used when config.registry.owner is unset.
-// Owner is always part of the image tag ("<owner>/<name>:<version>") so that
-// local and registry references stay consistent and carry namespace context;
-// "library" mirrors Docker Hub's implicit namespace for official images.
-const DefaultOwner = "library"
+// DefaultTaskTimeout is the time limit for one image's build (all of its
+// steps) when task_timeout is not set. Multi-arch builds under emulation are
+// slow, so it is generous.
+const DefaultTaskTimeout = 30 * time.Minute
 
 // BaseArg is the build argument every Dockerfile declares (`ARG BASE` before its
 // first FROM) and uses as its final stage's base image. arbor injects the parent
@@ -45,6 +51,28 @@ type Config struct {
 	// Runtime state
 	IsGitRepo bool   `yaml:"-"` // Set during config load
 	Path      string `yaml:"-"` // Path this config was loaded from
+
+	changes *gitChanges // see ChangedFiles
+}
+
+// gitChanges is a measured ChangedFiles result.
+type gitChanges struct {
+	baseRef string
+	base    string
+	files   []string
+	err     error
+}
+
+// ChangedFiles returns the point changes are measured from (for
+// Config.BaseRef) and the files changed since, relative to the working
+// directory (see git ChangedSince). It is measured once: the version check and
+// --changed-only of one run see the same changes.
+func (c *Config) ChangedFiles() (string, []string, error) {
+	if c.changes == nil || c.changes.baseRef != c.Config.BaseRef {
+		base, files, err := git.NewClient(".").ChangedSince(c.Config.BaseRef)
+		c.changes = &gitChanges{baseRef: c.Config.BaseRef, base: base, files: files, err: err}
+	}
+	return c.changes.base, c.changes.files, c.changes.err
 }
 
 // MainSource is the ID of the source holding the config file's own images.
@@ -61,9 +89,9 @@ type ConfigSection struct {
 	Builder       string            `yaml:"builder"`
 	Workers       int               `yaml:"workers,omitempty"`
 	Architectures []string          `yaml:"architectures,omitempty"`
-	Dockerfiles   string            `yaml:"dockerfiles,omitempty"` // Directory holding the Dockerfiles (default: src)
+	Dockerfiles   string            `yaml:"dockerfiles,omitempty"` // Directory holding the Dockerfiles, relative to the config file (default: src)
 	Labels        map[string]string `yaml:"labels,omitempty"`
-	TaskTimeout   string            `yaml:"task_timeout,omitempty"` // Task timeout duration (e.g., "300s")
+	TaskTimeout   string            `yaml:"task_timeout,omitempty"` // Task timeout duration (e.g., "45m")
 	Registry      RegistryConfig    `yaml:"registry,omitempty"`     // Push target (url + owner)
 
 	// Command defaults
@@ -76,10 +104,9 @@ type ConfigSection struct {
 	// Version validation settings
 	VersionIncrement string `yaml:"version_increment,omitempty"` // "patch" (default) or "minor"
 
-	// Runtime flags: omitempty keeps them out of a saved config, but the yaml
-	// tags let the override-merge set them (the source of truth is the merge).
-	DryRun bool   `yaml:"dry_run,omitempty"` // Simulate builds with mock tasks
-	Mode   string `yaml:"mode,omitempty"`    // Builder mode: normal, mock, mock-error
+	// Mode is the builder mode (normal, mock, mock-error), set from --dry-run
+	// and --with-errors through the overrides; the yaml tag lets them set it.
+	Mode string `yaml:"mode,omitempty"`
 }
 
 type ImageConfig struct {
@@ -92,8 +119,9 @@ type ImageConfig struct {
 	Images        map[string]*ImageConfig `yaml:"images,omitempty"`
 
 	// Internal fields populated during processing
-	Name    string `yaml:"-"`
-	Parent  string `yaml:"-"`
+	Key     string `yaml:"-"` // the image's own key in its `images:` map
+	Name    string `yaml:"-"` // its full name: the keys from its root, joined by NameSeparator
+	Parent  string `yaml:"-"` // its parent's full name ("" for a root)
 	Changed bool   `yaml:"-"`
 }
 
@@ -120,8 +148,8 @@ func LoadConfig(configPath string, overrides map[string]interface{}) (*Config, e
 	}
 
 	var config Config
-	if err := yaml.Unmarshal(data, &config); err != nil {
-		return nil, fmt.Errorf("failed to parse config: %w", err)
+	if err := decodeStrict(data, &config); err != nil {
+		return nil, fmt.Errorf("failed to parse config %s: %w", configPath, err)
 	}
 
 	// Overlay the override map (e.g. {"config": {"push": true}}) onto the parsed
@@ -136,9 +164,11 @@ func LoadConfig(configPath string, overrides map[string]interface{}) (*Config, e
 		}
 	}
 
-	// Record where this config came from and whether we're in a git repository.
+	// Record where this config came from and whether the working directory is
+	// in a git repository: every git command (changes, versions, revision
+	// label) runs there, and reports paths relative to it.
 	config.Path = configPath
-	config.IsGitRepo = isGitRepository(filepath.Dir(configPath))
+	config.IsGitRepo = isGitRepository(".")
 
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -146,10 +176,21 @@ func LoadConfig(configPath string, overrides map[string]interface{}) (*Config, e
 	return &config, nil
 }
 
+// decodeStrict decodes a YAML document into out, rejecting keys out has no
+// field for: a misspelled setting (base_imge:) fails instead of being silently
+// ignored. An empty document decodes to nothing.
+func decodeStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
 // checkRemovedSettings rejects settings that were removed with Dockerfile
-// generation, saying what replaces them. Without it an old config would fail
-// with a bare YAML type error (the dockerfiles mapping) or, worse, silently
-// lose its environment variables (envs is otherwise ignored).
+// generation, saying what replaces them: more helpful than the bare type or
+// unknown-field error the strict decoding would give.
 func checkRemovedSettings(file string, data []byte) error {
 	var doc map[string]any
 	if yaml.Unmarshal(data, &doc) != nil {
@@ -162,18 +203,19 @@ func checkRemovedSettings(file string, data []byte) error {
 				"(e.g. `dockerfiles: src`); source/destination were removed: Dockerfiles are built in place", file))
 		}
 	}
-	var walk func(images any)
-	walk = func(images any) {
+	var walk func(prefix string, images any)
+	walk = func(prefix string, images any) {
 		tree, _ := images.(map[string]any)
-		for _, name := range slices.Sorted(maps.Keys(tree)) {
-			img, _ := tree[name].(map[string]any)
+		for _, key := range slices.Sorted(maps.Keys(tree)) {
+			name := prefix + key
+			img, _ := tree[key].(map[string]any)
 			if _, ok := img["envs"]; ok {
 				errs = append(errs, fmt.Errorf("%s: image %q: envs was removed; set them with ENV in its Dockerfile", file, name))
 			}
-			walk(img["images"])
+			walk(name+NameSeparator, img["images"])
 		}
 	}
-	walk(doc["images"])
+	walk("", doc["images"])
 	return errors.Join(errs...)
 }
 
@@ -188,8 +230,7 @@ func (c *Config) Validate() error {
 		c.Config.Builder = builder.BuilderDocker
 	}
 	if !builder.IsBuilderSupported(c.Config.Builder) {
-		return fmt.Errorf("unsupported builder %q (supported: %s, %s, %s)", c.Config.Builder,
-			builder.BuilderDocker, builder.BuilderPodman, builder.BuilderBuildah)
+		return fmt.Errorf("unsupported builder %q (supported: %s)", c.Config.Builder, strings.Join(builder.SupportedBuilders, ", "))
 	}
 	if c.Config.SBOM && c.Config.Builder != builder.BuilderDocker {
 		return fmt.Errorf("sbom is only supported with the docker builder (builder: %s)", c.Config.Builder)
@@ -203,11 +244,6 @@ func (c *Config) Validate() error {
 	if c.Config.Dockerfiles == "" {
 		c.Config.Dockerfiles = "src"
 	}
-	// Owner is always present so every tag is namespace-qualified (local and
-	// registry alike); default to the shared "library" namespace when unset.
-	if c.Config.Registry.Owner == "" {
-		c.Config.Registry.Owner = DefaultOwner
-	}
 	if c.Config.VersionIncrement == "" {
 		c.Config.VersionIncrement = "patch"
 	}
@@ -215,7 +251,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid version_increment: %s (must be 'patch' or 'minor')", c.Config.VersionIncrement)
 	}
 	if c.Config.TaskTimeout == "" {
-		c.Config.TaskTimeout = "300s"
+		c.Config.TaskTimeout = DefaultTaskTimeout.String()
+	}
+	if d, err := time.ParseDuration(c.Config.TaskTimeout); err != nil || d <= 0 {
+		return fmt.Errorf("invalid task_timeout %q: want a positive duration such as 45m or 1h", c.Config.TaskTimeout)
 	}
 
 	c.ApplyGitConstraints()
@@ -227,10 +266,50 @@ func (c *Config) Validate() error {
 		c.Sources[MainSource] = &ImageSource{ID: MainSource, Path: c.Path, Images: c.Images}
 	}
 
-	for _, id := range c.SourceIDs() {
-		processImages(c, "", nil, c.Sources[id].Images)
+	var errs []error
+	// The owner is part of every image tag ("[url/]owner/name:version"); it
+	// has no default, so a tag always names whose image it is.
+	if c.Config.Registry.Owner == "" {
+		errs = append(errs, fmt.Errorf("config.registry.owner is required: the namespace every image tag starts with (registry: {owner: myorg})"))
 	}
-	return nil
+	for _, id := range c.SourceIDs() {
+		source := c.Sources[id]
+		errs = append(errs, processImages(c, source.Path, nil, source.Images)...)
+	}
+	errs = append(errs, c.checkTags()...)
+	return errors.Join(errs...)
+}
+
+// checkTags checks the tag every image is built under: a valid repository
+// name, and unique across all sources (two images under one tag would
+// overwrite each other).
+func (c *Config) checkTags() []error {
+	var errs []error
+	owners := map[string]string{} // tag -> the image that builds it
+	for _, id := range c.SourceIDs() {
+		source := c.Sources[id]
+		walkImages(source.Images, func(img *ImageConfig) {
+			where := describe(source.Path, img)
+			if repo := c.Config.Registry.Repository(img.Name); len(repo) > maxRepoLength {
+				errs = append(errs, fmt.Errorf("%s: repository %s is longer than %d characters", where, repo, maxRepoLength))
+			}
+			tag := c.Config.Registry.Tag(img.Name, img.Version)
+			if other, ok := owners[tag]; ok {
+				errs = append(errs, fmt.Errorf("%s and %s both build %s", other, where, tag))
+				return
+			}
+			owners[tag] = where
+		})
+	}
+	return errs
+}
+
+// describe names an image in an error: `<file>: image "<name>"`.
+func describe(file string, img *ImageConfig) string {
+	if file == "" {
+		return fmt.Sprintf("image %q", img.Name)
+	}
+	return fmt.Sprintf("%s: image %q", file, img.Name)
 }
 
 // SourceIDs returns the source IDs in a stable order: MainSource first, then
@@ -264,34 +343,60 @@ func walkImages(images map[string]*ImageConfig, fn func(*ImageConfig)) {
 	}
 }
 
-// processImages fills in the derived fields of an image tree, passing each
-// image's architectures down to its children: an image uses its own
-// architectures, else its parent's, else (for a root) the global ones.
-func processImages(config *Config, parentName string, parentArchs []string, images map[string]*ImageConfig) {
-	for name, img := range images {
-		img.Name = name
-		img.Parent = parentName
+// processImages fills in the derived fields of an image tree (file is where
+// it is defined, for errors) and checks every image:
+//
+//   - its key is valid (see checkKey); its name is its parent's name,
+//     NameSeparator and its key (a root's name is its key)
+//   - its version is valid (see ParseVersion)
+//   - only a root sets base_image: a child is built FROM its parent
+//   - its Dockerfile defaults to Dockerfile.<key>
+//   - it uses its own architectures, else its parent's, else (a root) the
+//     global ones; its own must be ones its parent is built for
+func processImages(c *Config, file string, parent *ImageConfig, images map[string]*ImageConfig) []error {
+	var errs []error
+	for _, key := range slices.Sorted(maps.Keys(images)) {
+		img := images[key]
+		if img == nil { // `name:` with nothing under it
+			img = &ImageConfig{}
+			images[key] = img
+		}
+		img.Key, img.Name, img.Parent = key, key, ""
+		if parent != nil {
+			img.Name, img.Parent = parent.Name+NameSeparator+key, parent.Name
+		}
+		where := describe(file, img)
 
-		// Set default dockerfile path if not specified
+		if err := checkKey(key); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", where, err))
+		}
+		if _, err := ParseVersion(img.Version); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", where, err))
+		}
+		if parent != nil && img.BaseImage != "" {
+			errs = append(errs, fmt.Errorf("%s: base_image is only for root images; a child is built FROM its parent %q", where, parent.Name))
+		}
 		if img.Dockerfile == "" {
-			img.Dockerfile = fmt.Sprintf("Dockerfile.%s", name)
+			img.Dockerfile = "Dockerfile." + key
 		}
 
-		if len(img.Architectures) == 0 {
-			if parentName != "" {
-				img.Architectures = parentArchs
-			} else {
-				img.Architectures = config.Config.Architectures
+		switch {
+		case len(img.Architectures) == 0 && parent != nil:
+			img.Architectures = parent.Architectures
+		case len(img.Architectures) == 0:
+			img.Architectures = c.Config.Architectures
+		case parent != nil:
+			for _, arch := range img.Architectures {
+				if !slices.Contains(parent.Architectures, arch) {
+					errs = append(errs, fmt.Errorf("%s: architecture %s is not one its parent %q is built for (%s)",
+						where, arch, parent.Name, strings.Join(parent.Architectures, ", ")))
+				}
 			}
 		}
 
-		processImages(config, name, img.Architectures, img.Images)
+		errs = append(errs, processImages(c, file, img, img.Images)...)
 	}
-}
-
-// IsInGitRepo returns whether the configuration is in a git repository
-func (c *Config) IsInGitRepo() bool {
-	return c.IsGitRepo
+	return errs
 }
 
 // ApplyGitConstraints disables features that require a git repository when none
@@ -316,37 +421,47 @@ func (c *Config) ApplyGitConstraints() {
 }
 
 // LoadAdditionalImages loads additional image definitions from glob patterns,
-// one source per file (named after the file), then re-runs Validate.
+// one source per file, then re-runs Validate. A source is named after its file
+// ("databases.yaml" → "databases"); the config file itself is skipped, and so
+// are files without images. Every pattern must match a file, and two files may
+// not give the same source name (nor MainSource's): their images would replace
+// each other.
 func (c *Config) LoadAdditionalImages(configPath string, patterns []string) error {
-	// Get absolute path of config file for comparison
 	absConfigPath, err := filepath.Abs(configPath)
 	if err != nil {
-		absConfigPath = configPath // Fall back to relative path if abs fails
+		absConfigPath = configPath
 	}
+	if c.Sources == nil {
+		c.Sources = make(map[string]*ImageSource)
+	}
+	loaded := map[string]string{} // abs path -> source ID, files matched by several patterns load once
 
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			return fmt.Errorf("invalid glob pattern %s: %w", pattern, err)
 		}
+		if len(matches) == 0 {
+			return fmt.Errorf("--sources pattern %q matches no file", pattern)
+		}
 
 		for _, file := range matches {
-			// Get absolute path of this file for comparison
 			absFile, err := filepath.Abs(file)
 			if err != nil {
-				absFile = file // Fall back to relative path if abs fails
+				absFile = file
 			}
-
-			// Skip if this is the main config file
-			if absFile == absConfigPath {
+			if absFile == absConfigPath || loaded[absFile] != "" {
 				continue
 			}
 
-			// Extract source ID from filename (e.g., "databases.yaml" -> "databases")
-			sourceID := filepath.Base(file)
-			sourceID = sourceID[:len(sourceID)-len(filepath.Ext(sourceID))]
+			sourceID := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+			if sourceID == MainSource {
+				return fmt.Errorf("--sources file %s: the name %q is reserved for the config file's own images; rename the file", file, MainSource)
+			}
+			if other, ok := c.Sources[sourceID]; ok {
+				return fmt.Errorf("--sources files %s and %s have the same name %q: rename one", other.Path, file, sourceID)
+			}
 
-			// Load the YAML file
 			data, err := os.ReadFile(file)
 			if err != nil {
 				return fmt.Errorf("failed to read image file %s: %w", file, err)
@@ -354,27 +469,18 @@ func (c *Config) LoadAdditionalImages(configPath string, patterns []string) erro
 			if err := checkRemovedSettings(file, data); err != nil {
 				return err
 			}
-
-			// Parse only the images section
+			// A --sources file holds images only.
 			var imageFile struct {
 				Images map[string]*ImageConfig `yaml:"images"`
 			}
-			if err := yaml.Unmarshal(data, &imageFile); err != nil {
-				return fmt.Errorf("failed to parse image file %s: %w", file, err)
+			if err := decodeStrict(data, &imageFile); err != nil {
+				return fmt.Errorf("failed to parse image file %s (it may only have an images section): %w", file, err)
 			}
-
+			loaded[absFile] = sourceID
 			if len(imageFile.Images) == 0 {
-				continue // Skip files with no images
+				continue
 			}
-
-			if c.Sources == nil {
-				c.Sources = make(map[string]*ImageSource)
-			}
-			c.Sources[sourceID] = &ImageSource{
-				ID:     sourceID,
-				Path:   file,
-				Images: imageFile.Images,
-			}
+			c.Sources[sourceID] = &ImageSource{ID: sourceID, Path: file, Images: imageFile.Images}
 		}
 	}
 
@@ -382,23 +488,29 @@ func (c *Config) LoadAdditionalImages(configPath string, patterns []string) erro
 	return c.Validate()
 }
 
-// GetTaskTimeout returns the task timeout as a Duration
+// GetTaskTimeout returns the task timeout (Validate rejects invalid ones and
+// sets the default).
 func (c *Config) GetTaskTimeout() time.Duration {
-	if c.Config.TaskTimeout == "" {
-		return 300 * time.Second // Default 5 minutes
+	if d, err := time.ParseDuration(c.Config.TaskTimeout); err == nil && d > 0 {
+		return d
 	}
+	return DefaultTaskTimeout
+}
 
-	duration, err := time.ParseDuration(c.Config.TaskTimeout)
-	if err != nil {
-		log.Warn().Str("task_timeout", c.Config.TaskTimeout).Msg("invalid task_timeout, using default 300s")
-		return 300 * time.Second
+// DockerfilesDir returns the directory holding the Dockerfiles: the
+// dockerfiles setting, resolved relative to the config file's folder (so a
+// config works from any working directory). Every path arbor reports or builds
+// with starts from it, relative to the working directory unless the config
+// path or the setting is absolute.
+func (c *Config) DockerfilesDir() string {
+	if filepath.IsAbs(c.Config.Dockerfiles) {
+		return filepath.Clean(c.Config.Dockerfiles)
 	}
-
-	return duration
+	return filepath.Join(filepath.Dir(c.Path), c.Config.Dockerfiles)
 }
 
 // GetDockerfilePath returns the image's Dockerfile path inside dir (the
-// config's dockerfiles directory). One Dockerfile per image; architecture is a
+// config's DockerfilesDir). One Dockerfile per image; architecture is a
 // build-time flag, not a file variant.
 func (img *ImageConfig) GetDockerfilePath(dir string) string {
 	return filepath.Join(dir, img.Dockerfile)

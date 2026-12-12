@@ -1,4 +1,4 @@
-.PHONY: fmt vet lint lint-fix test test-all test-unit test-integration test-race test-coverage test-coverage-html \
+.PHONY: ci fmt fmt-check tidy-check vet lint lint-fix test test-unit test-integration test-coverage test-coverage-html \
         build build-all build-linux-amd64 build-linux-arm64 build-darwin-arm64 run \
         example-validate example-plan example-build \
         release release-snapshot clean deps install help
@@ -15,9 +15,24 @@ example_list = $(if $(EXAMPLE),$(EXAMPLE),$(EXAMPLES))
 # Set DRY=1 to simulate builds instead of running real docker.
 DRY ?=
 
+# Every check a change (and a release tag) should pass, in one go:
+# formatting, go.mod, vet, lint, every test, and every example validated and
+# built as a dry run.
+ci: fmt-check tidy-check vet lint test example-validate
+	@$(MAKE) --no-print-directory example-build DRY=1
+
 # Development commands
 fmt:
 	go fmt ./...
+
+# Fail (listing the files) when gofmt would change something.
+fmt-check:
+	@files=$$(gofmt -l .); if [ -n "$$files" ]; then \
+		echo "gofmt would change (run make fmt):"; echo "$$files"; exit 1; fi
+
+# Fail (showing the diff) when go.mod/go.sum are not tidy.
+tidy-check:
+	go mod tidy -diff
 
 vet:
 	go vet ./...
@@ -31,21 +46,17 @@ lint-fix:
 	golangci-lint run --fix
 
 # Test commands
+# Every test (unit and integration), with the race detector: builds run in
+# parallel. Add -v with TESTFLAGS=-v.
 test:
-	go test -v ./...
+	go test -race $(TESTFLAGS) ./...
 
-test-all: test-unit test-integration
-
+# One half of the suite.
 test-unit:
-	@echo "Running unit tests..."
-	go test -v ./internal/... ./cmd/...
+	go test -race $(TESTFLAGS) ./internal/... ./cmd/...
 
 test-integration:
-	@echo "Running integration tests..."
-	go test -v ./test/integration/...
-
-test-race:
-	go test -race ./...
+	go test -race $(TESTFLAGS) ./test/integration/...
 
 test-coverage:
 	go test -cover -coverprofile=coverage.out ./internal/... ./cmd/...
@@ -117,20 +128,22 @@ deps:
 
 # Install binary
 install: build
-	cp dist/$(BINARY_NAME)_*/$(BINARY_NAME) $(GOPATH)/bin/
+	cp dist/$(BINARY_NAME)_*/$(BINARY_NAME) $$(go env GOPATH)/bin/
 
 # Help
 help:
 	@echo "Available commands:"
+	@echo "  ci                 - Every check: fmt-check, tidy-check, vet, lint, test, examples"
 	@echo "  fmt                - Format Go code"
+	@echo "  fmt-check          - Fail when gofmt would change a file"
+	@echo "  tidy-check         - Fail when go.mod/go.sum are not tidy"
 	@echo "  vet                - Run go vet"
+	@echo "  lint               - Run golangci-lint"
 	@echo ""
 	@echo "Testing:"
-	@echo "  test               - Run all tests (verbose)"
-	@echo "  test-all           - Run unit and integration tests"
-	@echo "  test-unit          - Run unit tests only"
-	@echo "  test-integration   - Run integration tests only"
-	@echo "  test-race          - Run tests with the race detector"
+	@echo "  test               - Run every test, with the race detector (TESTFLAGS=-v for verbose)"
+	@echo "  test-unit          - Run the unit tests only"
+	@echo "  test-integration   - Run the integration tests only"
 	@echo "  test-coverage      - Run tests with coverage (terminal)"
 	@echo "  test-coverage-html - Run tests with coverage (HTML)"
 	@echo ""

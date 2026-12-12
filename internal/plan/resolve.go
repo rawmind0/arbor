@@ -30,7 +30,7 @@ func Resolve(cfg *config.Config) (*BuildPlan, bool, error) {
 
 	generator := NewGenerator(cfg)
 	if cfg.Config.ChangedOnly {
-		if err := config.NewChangeDetector(cfg, ".").DetectChanges(cfg.Config.BaseRef); err != nil {
+		if err := config.NewChangeDetector(cfg, ".").DetectChanges(); err != nil {
 			return nil, false, fmt.Errorf("failed to detect changes: %w", err)
 		}
 		buildPlan, err := generator.GenerateChanged()

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"regexp"
@@ -26,7 +28,7 @@ func (c *Config) ChangedImages(files []string) map[*ImageConfig]string {
 	byDockerfile := map[string][]*ImageConfig{} // Dockerfile -> images built from it
 	folders := map[string][]string{}            // folder -> its Dockerfiles
 	for _, img := range c.allImages() {
-		df := cleanPath(img.GetDockerfilePath(c.Config.Dockerfiles))
+		df := cleanPath(img.GetDockerfilePath(c.DockerfilesDir()))
 		if len(byDockerfile[df]) == 0 {
 			folders[path.Dir(df)] = append(folders[path.Dir(df)], df)
 		}
@@ -103,4 +105,71 @@ func mentions(dockerfile, rel string) bool {
 		}
 	}
 	return false
+}
+
+// ChangeDetectionWarnings reports the copies change detection can't follow:
+// in a folder shared by several Dockerfiles a changed file is matched by its
+// name in the Dockerfile (see ChangedImages), so a COPY/ADD of the whole folder
+// (".") or through a glob misses changes. Such an image needs its own folder.
+func (c *Config) ChangeDetectionWarnings() []string {
+	folders := map[string]map[string]bool{} // folder -> its Dockerfiles
+	for _, img := range c.allImages() {
+		df := cleanPath(img.GetDockerfilePath(c.DockerfilesDir()))
+		if folders[path.Dir(df)] == nil {
+			folders[path.Dir(df)] = map[string]bool{}
+		}
+		folders[path.Dir(df)][df] = true
+	}
+
+	var warnings []string
+	for _, img := range c.allImages() {
+		df := cleanPath(img.GetDockerfilePath(c.DockerfilesDir()))
+		if len(folders[path.Dir(df)]) < 2 {
+			continue
+		}
+		instrs, err := parseDockerfile(df)
+		if err != nil {
+			continue // reported by ValidateDockerfiles
+		}
+		for _, in := range instrs {
+			if src, ok := untrackableSource(in); ok {
+				warnings = append(warnings, fmt.Sprintf(
+					"image %q (%s, line %d): %s %s in a folder shared by several Dockerfiles: changes to what it copies aren't detected; give the image its own folder (dockerfile: %s/Dockerfile)",
+					img.Name, df, in.Line, in.Cmd, src, img.Key))
+				break
+			}
+		}
+	}
+	return warnings
+}
+
+// untrackableSource returns the first source of a COPY/ADD (not one copying
+// from a stage or image, --from) that names the whole folder or a glob.
+func untrackableSource(in instruction) (string, bool) {
+	if in.Cmd != "COPY" && in.Cmd != "ADD" {
+		return "", false
+	}
+	args := in.Args
+	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		if strings.HasPrefix(args[0], "--from") {
+			return "", false
+		}
+		args = args[1:]
+	}
+	if len(args) > 0 && strings.HasPrefix(args[0], "[") { // JSON form
+		var list []string
+		if json.Unmarshal([]byte(strings.Join(args, " ")), &list) != nil {
+			return "", false
+		}
+		args = list
+	}
+	if len(args) < 2 {
+		return "", false
+	}
+	for _, src := range args[:len(args)-1] {
+		if src == "." || src == "./" || strings.ContainsAny(src, "*?[") {
+			return src, true
+		}
+	}
+	return "", false
 }

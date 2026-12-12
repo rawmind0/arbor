@@ -1,12 +1,12 @@
 # The "api" stack — an independent hierarchy loaded as a separate source.
 images:
   api-base:
-    version: 1.0.1
+    version: 1.0.2
     base_image: ubuntu:22.04
     args:
       GO_VERSION: "1.23.5"
     images:
       api:             # FROM api-base
-        version: 1.0.1
+        version: 1.0.2
       worker:          # FROM api-base
-        version: 1.0.1
+        version: 1.0.2

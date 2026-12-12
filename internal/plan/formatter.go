@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rawmind0/arbor/internal/builder"
 )
 
 //go:embed templates/*.tmpl
@@ -20,9 +22,9 @@ var templateFS embed.FS
 // not text rendering.
 var formatTemplates = template.Must(template.New("plan").Funcs(template.FuncMap{
 	"join":    strings.Join,
-	"shell":   shellJoin,
+	"step":    stepLine,
+	"checks":  checksLine,
 	"add":     func(a, b int) int { return a + b },
-	"sub":     func(a, b int) int { return a - b },
 	"rfc3339": func(t time.Time) string { return t.Format(time.RFC3339) },
 	// commandFor finds a queue's build command by image tag (batches list tags).
 	"commandFor": func(q Queue, tag string) *BuildCommand {
@@ -35,22 +37,23 @@ var formatTemplates = template.Must(template.New("plan").Funcs(template.FuncMap{
 	},
 }).ParseFS(templateFS, "templates/*.tmpl"))
 
-// shellJoin joins a command's arguments into one shell line, single-quoting the
-// arguments the shell would otherwise split or interpret (e.g. the `sh -c`
-// script of a registry login).
-func shellJoin(args []string) string {
-	quoted := make([]string, len(args))
-	for i, a := range args {
-		quoted[i] = shellQuote(a)
+// stepLine renders a step as a shell line; a failure of an IgnoreError step is
+// expected, so the line tolerates it (and drops its output).
+func stepLine(step builder.Step) string {
+	if step.IgnoreError {
+		return builder.ShellJoin(step.Args) + " >/dev/null 2>&1 || true"
 	}
-	return strings.Join(quoted, " ")
+	return builder.ShellJoin(step.Args)
 }
 
-func shellQuote(s string) string {
-	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-") == "" {
-		return s
+// checksLine renders availability checks as one shell condition that holds
+// when one of them succeeds (their output dropped).
+func checksLine(checks []builder.Step) string {
+	parts := make([]string, len(checks))
+	for i, c := range checks {
+		parts[i] = builder.ShellJoin(c.Args) + " >/dev/null 2>&1"
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return strings.Join(parts, " || ")
 }
 
 // Formatter renders a build plan to a writer in a chosen format.

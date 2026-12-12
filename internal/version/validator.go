@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -17,7 +16,6 @@ import (
 
 // ValidationResult contains the results of version validation
 type ValidationResult struct {
-	Valid           bool
 	UpdatesRequired map[string]VersionUpdate // "<source>/<image>" -> update info
 	Warnings        []string
 	Errors          []string
@@ -30,18 +28,7 @@ type VersionUpdate struct {
 	OldVersion string
 	NewVersion string
 	Reason     string
-	UpdateType UpdateType
 }
-
-// UpdateType represents the type of version update
-type UpdateType int
-
-const (
-	UpdateTypePatch UpdateType = iota
-	UpdateTypeMinor
-	UpdateTypeMajor
-	UpdateTypeForced // When parent changed
-)
 
 // Validator checks image versions against the changes, source by source: the
 // config file's images and every --sources file.
@@ -63,12 +50,14 @@ func updateKey(source, image string) string {
 	return source + "/" + image
 }
 
-// Validate checks every source's images and returns the required updates:
+// Validate checks every source's images and returns the required updates
+// (versions themselves are checked when the config loads, see
+// config.ParseVersion):
 //
-//   - every version must be valid semver
-//   - an image with a change in its Dockerfile folder since the base (see git
-//     ChangedSince and config.ChangedImages) needs a bump while its version still equals its version at the base,
-//     and the bump cascades to its children (with the same condition)
+//   - an image changed since the base (its Dockerfile folder, its entry or the
+//     global settings, see config.ChangeDetector.ImageChanges) needs a bump
+//     while its version still equals its version at the base, and the bump
+//     cascades to its children (with the same condition)
 //
 // Comparing against the base version makes the check idempotent: once an image
 // is bumped, in any commit of the branch, it is no longer flagged. Images that
@@ -87,7 +76,6 @@ func (v *Validator) Validate() (*ValidationResult, error) {
 
 	for _, id := range v.config.SourceIDs() {
 		source := v.config.Sources[id]
-		validateSemver(source.Images, result)
 		if changed == nil {
 			continue // no git: change detection skipped (warned)
 		}
@@ -99,13 +87,12 @@ func (v *Validator) Validate() (*ValidationResult, error) {
 		s.walk(source.Images)
 	}
 
-	result.Valid = len(result.UpdatesRequired) == 0 && len(result.Errors) == 0
 	return result, nil
 }
 
 // changes returns the base commit and the images changed since it (with the
-// file that changed each), or nil (with a warning) when change detection is not
-// possible.
+// reason for each, see config.ChangeDetector.ImageChanges), or nil (with a
+// warning) when change detection is not possible.
 func (v *Validator) changes(result *ValidationResult) (string, map[*config.ImageConfig]string, error) {
 	if !v.gitClient.IsGitRepo() {
 		result.Warnings = append(result.Warnings, "Not a git repository, skipping dockerfile change detection")
@@ -115,31 +102,32 @@ func (v *Validator) changes(result *ValidationResult) (string, map[*config.Image
 		result.Warnings = append(result.Warnings, "No commits yet, skipping dockerfile change detection")
 		return "", nil, nil
 	}
-	base, files, err := v.gitClient.ChangedSince(v.config.Config.BaseRef)
+	base, files, err := v.config.ChangedFiles()
 	if err != nil {
 		return "", nil, err
 	}
-	return base, v.config.ChangedImages(files), nil
+	// The same changes --changed-only rebuilds, except those that leave an
+	// image's content as it was (its own version, push/registry).
+	changes, err := config.NewChangeDetector(v.config, ".").ImageChanges(base, files, true)
+	if err != nil {
+		return "", nil, err
+	}
+	return base, changes, nil
 }
 
 // sourceCheck proposes the bumps for one source's image tree.
 type sourceCheck struct {
 	v            *Validator
 	source       string
-	changed      map[*config.ImageConfig]string // image -> the file that changed it
+	changed      map[*config.ImageConfig]string // image -> why it changed
 	baseVersions map[string]string
 	result       *ValidationResult
 }
 
-// walk visits the tree parents first, proposing a bump for every image with a
-// change in its Dockerfile folder (Config.ChangedImages).
+// walk visits the tree parents first, proposing a bump for every changed image.
 func (s *sourceCheck) walk(images map[string]*config.ImageConfig) {
 	for _, img := range sortedImages(images) {
-		if file, ok := s.changed[img]; ok {
-			reason := fmt.Sprintf("%s (in its Dockerfile folder) has been modified", file)
-			if file == filepath.ToSlash(filepath.Clean(img.GetDockerfilePath(s.v.config.Config.Dockerfiles))) {
-				reason = fmt.Sprintf("Dockerfile %s has been modified", file)
-			}
+		if reason, ok := s.changed[img]; ok {
 			s.propose(img, reason)
 		}
 		s.walk(img.Images)
@@ -157,8 +145,7 @@ func (s *sourceCheck) propose(img *config.ImageConfig, reason string) {
 		return
 	}
 
-	updateType := s.v.configuredUpdateType()
-	next, err := Bump(img.Version, updateType == UpdateTypeMinor)
+	next, err := Bump(img.Version, s.v.config.Config.VersionIncrement == "minor")
 	if err != nil {
 		s.result.Errors = append(s.result.Errors,
 			fmt.Sprintf("Cannot update '%s': invalid current version '%s'", img.Name, img.Version))
@@ -171,7 +158,6 @@ func (s *sourceCheck) propose(img *config.ImageConfig, reason string) {
 		OldVersion: img.Version,
 		NewVersion: next,
 		Reason:     reason,
-		UpdateType: updateType,
 	}
 
 	for _, child := range sortedImages(img.Images) {
@@ -179,29 +165,8 @@ func (s *sourceCheck) propose(img *config.ImageConfig, reason string) {
 	}
 }
 
-// validateSemver records an error for every image without a valid version.
-func validateSemver(images map[string]*config.ImageConfig, result *ValidationResult) {
-	for _, img := range sortedImages(images) {
-		if img.Version == "" {
-			result.Errors = append(result.Errors, fmt.Sprintf("Image '%s' is missing version", img.Name))
-		} else if _, err := Parse(img.Version); err != nil {
-			result.Errors = append(result.Errors,
-				fmt.Sprintf("Image '%s' has invalid version '%s': %v", img.Name, img.Version, err))
-		}
-		validateSemver(img.Images, result)
-	}
-}
-
-// configuredUpdateType returns the update type based on configuration
-func (v *Validator) configuredUpdateType() UpdateType {
-	if v.config.Config.VersionIncrement == "minor" {
-		return UpdateTypeMinor
-	}
-	return UpdateTypePatch
-}
-
 // baseVersions reads a source file (the config file or a --sources file) as it
-// was at the base commit and returns each image's version there (name →
+// was at the base commit and returns each image's version there (full name →
 // version). A file that did not exist at the base yields an empty map: every
 // image in it is new.
 func (v *Validator) baseVersions(base, path string) (map[string]string, error) {
@@ -223,17 +188,18 @@ func (v *Validator) baseVersions(base, path string) (map[string]string, error) {
 	if err := yaml.Unmarshal(data, &old); err != nil {
 		return nil, fmt.Errorf("failed to parse %s at %s: %w", path, base, err)
 	}
-	var walk func(images map[string]*config.ImageConfig)
-	walk = func(images map[string]*config.ImageConfig) {
-		for name, img := range images {
+	var walk func(prefix string, images map[string]*config.ImageConfig)
+	walk = func(prefix string, images map[string]*config.ImageConfig) {
+		for key, img := range images {
 			if img == nil {
 				continue
 			}
+			name := prefix + key
 			versions[name] = img.Version
-			walk(img.Images)
+			walk(name+config.NameSeparator, img.Images)
 		}
 	}
-	walk(old.Images)
+	walk("", old.Images)
 	return versions, nil
 }
 

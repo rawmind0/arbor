@@ -19,17 +19,17 @@ func TestLoad_RemovedSettings(t *testing.T) {
 	}{
 		{
 			name:    "old dockerfiles mapping",
-			config:  "config:\n  dockerfiles:\n    source: src\n    destination: build\nimages:\n  app:\n    version: 1.0.0\n",
+			config:  "config:\n  registry:\n    owner: test\n  dockerfiles:\n    source: src\n    destination: build\nimages:\n  app:\n    version: 1.0.0\n",
 			wantErr: []string{"config.dockerfiles is now the Dockerfiles directory"},
 		},
 		{
 			name:    "envs on a nested image",
-			config:  "images:\n  base:\n    version: 1.0.0\n    images:\n      app:\n        version: 1.0.0\n        envs:\n          PORT: \"80\"\n",
-			wantErr: []string{`image "app": envs was removed; set them with ENV in its Dockerfile`},
+			config:  "config:\n  registry:\n    owner: test\nimages:\n  base:\n    version: 1.0.0\n    images:\n      app:\n        version: 1.0.0\n        envs:\n          PORT: \"80\"\n",
+			wantErr: []string{`image "base_app": envs was removed; set them with ENV in its Dockerfile`},
 		},
 		{
 			name:    "envs in a sources file",
-			config:  "images:\n  base:\n    version: 1.0.0\n",
+			config:  "config:\n  registry:\n    owner: test\nimages:\n  base:\n    version: 1.0.0\n",
 			sources: "images:\n  api:\n    version: 1.0.0\n    envs:\n      PORT: \"80\"\n",
 			wantErr: []string{"sources.yaml", `image "api": envs was removed`},
 		},

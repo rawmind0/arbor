@@ -4,6 +4,8 @@ digraph BuildPlan {
 
 {{range .Queues}}{{range .Commands}}  "{{.ImageTag}}" [label="{{.ImageName}}\n{{.Architecture}}"];
 {{end}}{{end -}}
+{{range .Queues}}{{range .Commands}}{{if .DependsOn}}  "{{.ImageTag}}" -> "{{.DependsOn}}";
+{{end}}{{end}}{{end -}}
 {{range $qi, $q := .Queues}}
 {{- if gt (len $.Queues) 1}}
   subgraph cluster_queue_{{$qi}} {
