@@ -62,7 +62,7 @@ func TestCheck_CascadesToChildren(t *testing.T) {
 	r := examples.Repo(t, "hierarchy")
 	r.Append(examples.Dockerfile("hierarchy", "nodejs"), "RUN echo changed\n")
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "hierarchy")),
-		"nodejs 20.0.1→20.0.2", "nodejs22 22.0.0→22.0.1", "frontend 1.0.1→1.0.2", "backend 1.0.1→1.0.2")
+		"ubuntu_nodejs 20.0.2→20.0.3", "ubuntu_nodejs22 22.0.1→22.0.2", "ubuntu_nodejs_frontend 1.0.2→1.0.3", "ubuntu_nodejs_backend 1.0.2→1.0.3")
 }
 
 // A change in an image's Dockerfile folder needs a bump, like a change to its
@@ -73,33 +73,33 @@ func TestCheck_DockerfileFolderChanged(t *testing.T) {
 	r.Append("examples/hierarchy/src/frontend/static/index.html", "<p>changed</p>\n")
 	r.Write("examples/hierarchy/src/api/README", "notes\n")
 	result := mustValidate(t, examples.LoadRepo(t, "hierarchy"))
-	wantBumps(t, bumps(t, examples.LoadRepo(t, "hierarchy")), "frontend 1.0.1→1.0.2", "api 1.0.0→1.0.1")
-	if got := result.UpdatesRequired["main/frontend"].Reason; got !=
+	wantBumps(t, bumps(t, examples.LoadRepo(t, "hierarchy")), "ubuntu_nodejs_frontend 1.0.2→1.0.3", "ubuntu_api 1.0.1→1.0.2")
+	if got := result.UpdatesRequired["main/ubuntu_nodejs_frontend"].Reason; got !=
 		"examples/hierarchy/src/frontend/static/index.html (in its Dockerfile folder) has been modified" {
 		t.Errorf("frontend reason = %q", got)
 	}
 
 	// podman bumps minor (version_increment: minor) and keeps the "v" prefix.
 	r.Write("examples/podman/src/app/util.py", "VALUE = 1\n")
-	wantBumps(t, bumps(t, examples.LoadRepo(t, "podman")), "app v1.0.0→v1.1.0")
+	wantBumps(t, bumps(t, examples.LoadRepo(t, "podman")), "alpine_python_app v1.1.0→v1.2.0")
 
 	// A shared file mentioned by Dockerfile.ubuntu: ubuntu and all its children.
 	r.Git("checkout", "-q", "--", ".")
 	r.Git("clean", "-qfd")
 	r.Append("examples/hierarchy/src/conf/apt.conf", "# changed\n")
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "hierarchy")),
-		"ubuntu 22.04.1→22.04.2", "nodejs 20.0.1→20.0.2", "nodejs22 22.0.0→22.0.1",
-		"frontend 1.0.1→1.0.2", "backend 1.0.1→1.0.2", "golang 1.23.6→1.23.7",
-		"worker 1.0.1→1.0.2", "api 1.0.0→1.0.1")
+		"ubuntu 22.04.2→22.04.3", "ubuntu_nodejs 20.0.2→20.0.3", "ubuntu_nodejs22 22.0.1→22.0.2",
+		"ubuntu_nodejs_frontend 1.0.2→1.0.3", "ubuntu_nodejs_backend 1.0.2→1.0.3", "ubuntu_golang 1.23.7→1.23.8",
+		"ubuntu_golang_worker 1.0.2→1.0.3", "ubuntu_api 1.0.1→1.0.2")
 }
 
 func TestCheck_RootChangeCascadesToAll(t *testing.T) {
 	r := examples.Repo(t, "hierarchy")
 	r.Append(examples.Dockerfile("hierarchy", "ubuntu"), "RUN echo changed\n")
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "hierarchy")),
-		"ubuntu 22.04.1→22.04.2", "nodejs 20.0.1→20.0.2", "nodejs22 22.0.0→22.0.1",
-		"frontend 1.0.1→1.0.2", "backend 1.0.1→1.0.2", "golang 1.23.6→1.23.7",
-		"worker 1.0.1→1.0.2", "api 1.0.0→1.0.1")
+		"ubuntu 22.04.2→22.04.3", "ubuntu_nodejs 20.0.2→20.0.3", "ubuntu_nodejs22 22.0.1→22.0.2",
+		"ubuntu_nodejs_frontend 1.0.2→1.0.3", "ubuntu_nodejs_backend 1.0.2→1.0.3", "ubuntu_golang 1.23.7→1.23.8",
+		"ubuntu_golang_worker 1.0.2→1.0.3", "ubuntu_api 1.0.1→1.0.2")
 }
 
 // Images from a --sources file are checked like the config file's own images.
@@ -108,7 +108,7 @@ func TestCheck_SourcesFilesAreChecked(t *testing.T) {
 	r.Append(examples.Dockerfile("multisource", "api"), "RUN echo changed\n")      // services.yaml
 	r.Append(examples.Dockerfile("multisource", "web-base"), "RUN echo changed\n") // config.yaml
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "multisource")),
-		"api 1.0.1→1.0.2", "web-base 1.0.1→1.0.2", "site 1.0.1→1.0.2", "admin 1.0.1→1.0.2")
+		"api-base_api 1.0.2→1.0.3", "web-base 1.0.2→1.0.3", "web-base_site 1.0.2→1.0.3", "web-base_admin 1.0.2→1.0.3")
 }
 
 // --fix writes every bump into the file its image is defined in, changing only
@@ -123,9 +123,9 @@ func TestFix_OnlyVersionValuesChange(t *testing.T) {
 	fix(t, "multisource")
 
 	wantOnlyVersionsChanged(t, mainBefore, r.Read("examples/multisource/config.yaml"),
-		"site:", "1.0.2")
+		"site:", "1.0.3")
 	wantOnlyVersionsChanged(t, servicesBefore, r.Read("examples/multisource/services.yaml"),
-		"api-base:", "1.0.2", "api:", "1.0.2", "worker:", "1.0.2")
+		"api-base:", "1.0.3", "api:", "1.0.3", "worker:", "1.0.3")
 
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "multisource")))
 }
@@ -167,13 +167,13 @@ func TestCheck_TwoCommitBranch_ChangeInFirstCommit(t *testing.T) {
 	r.Commit("change app")
 	r.Write("NOTES", "unrelated\n")
 	r.Commit("unrelated")
-	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "app 1.0.1→1.0.2")
+	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "base_app 1.0.2→1.0.3")
 }
 
 // Bump in the first commit, Dockerfile edit in the second: already bumped.
 func TestCheck_TwoCommitBranch_BumpThenEdit(t *testing.T) {
 	r := examples.Repo(t, "minimal")
-	if err := config.UpdateVersions("examples/minimal/config.yaml", map[string]string{"app": "1.0.2"}); err != nil {
+	if err := config.UpdateVersions("examples/minimal/config.yaml", map[string]string{"base_app": "1.0.3"}); err != nil {
 		t.Fatal(err)
 	}
 	r.Commit("bump app")
@@ -184,7 +184,7 @@ func TestCheck_TwoCommitBranch_BumpThenEdit(t *testing.T) {
 
 func TestCheck_NewImageNeedsNoBump(t *testing.T) {
 	r := examples.Repo(t, "minimal")
-	r.Append("examples/minimal/config.yaml", "      extra:\n        version: 1.0.0\n")
+	r.Append("examples/minimal/config.yaml", "      extra:\n        version: 1.0.1\n")
 	r.Write(examples.Dockerfile("minimal", "extra"), "ARG BASE\nFROM ${BASE}\n")
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")))
 }
@@ -203,7 +203,7 @@ func TestCheck_DefaultBranchAfterMerge(t *testing.T) {
 
 	r.Append(examples.Dockerfile("minimal", "app"), "RUN echo hotfix\n")
 	r.Commit("hotfix without bump")
-	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "app 1.0.2→1.0.3")
+	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "base_app 1.0.3→1.0.4")
 }
 
 // On master, uncommitted changes are what is checked.
@@ -212,7 +212,7 @@ func TestCheck_DefaultBranchUncommitted(t *testing.T) {
 	r.Git("checkout", "-q", "master")
 	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")))
 	r.Append(examples.Dockerfile("minimal", "base"), "RUN echo changed\n")
-	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "base 1.0.1→1.0.2", "app 1.0.1→1.0.2")
+	wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "base 1.0.2→1.0.3", "base_app 1.0.2→1.0.3")
 }
 
 // Default base ref: master, else main; neither → error until base_ref is set.
@@ -223,7 +223,7 @@ func TestCheck_BaseRefResolution(t *testing.T) {
 		r.Commit("init")
 		r.Git("checkout", "-q", "-b", "feature")
 		r.Append(examples.Dockerfile("minimal", "app"), "RUN echo changed\n")
-		wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "app 1.0.1→1.0.2")
+		wantBumps(t, bumps(t, examples.LoadRepo(t, "minimal")), "base_app 1.0.2→1.0.3")
 	})
 	t.Run("neither", func(t *testing.T) {
 		r := testutil.NewRepo(t, "develop")
@@ -251,7 +251,7 @@ func TestCheck_BaseRefResolution(t *testing.T) {
 func TestCheck_MinorIncrement(t *testing.T) {
 	r := examples.Repo(t, "podman")
 	r.Append(examples.Dockerfile("podman", "python"), "RUN echo changed\n")
-	wantBumps(t, bumps(t, examples.LoadRepo(t, "podman")), "python 3.12.0→3.13.0", "app v1.0.0→v1.1.0")
+	wantBumps(t, bumps(t, examples.LoadRepo(t, "podman")), "alpine_python 3.13.0→3.14.0", "alpine_python_app v1.1.0→v1.2.0")
 }
 
 // Check is the plan/build gate: an error listing the bumps, nil when consistent.
@@ -262,18 +262,86 @@ func TestCheck_Gate(t *testing.T) {
 	}
 	r.Append(examples.Dockerfile("minimal", "app"), "RUN echo changed\n")
 	err := NewValidator(examples.LoadRepo(t, "minimal")).Check()
-	if err == nil || !strings.Contains(err.Error(), "app: 1.0.1 → 1.0.2") ||
+	if err == nil || !strings.Contains(err.Error(), "app: 1.0.2 → 1.0.3") ||
 		!strings.Contains(err.Error(), "arbor validate --fix") {
 		t.Fatalf("Check() = %v, want the app bump and a pointer to `arbor validate --fix`", err)
 	}
 }
 
-func TestCheck_InvalidVersion(t *testing.T) {
-	cfg := examples.Files(t, map[string]string{
-		"config.yaml": "images:\n  app:\n    version: not-a-version\n    base_image: alpine:3.18\n",
-	})
-	err := NewValidator(cfg).Check()
-	if err == nil || !strings.Contains(err.Error(), "invalid version") {
-		t.Fatalf("Check() = %v, want an invalid version error", err)
+// A change to an image's entry changes what is built under its tag, so it needs
+// a bump like a Dockerfile change: base_image here (cascading to the child).
+func TestCheck_EntryChangeNeedsBump(t *testing.T) {
+	r := examples.Repo(t, examples.Minimal)
+	r.Replace("examples/minimal/config.yaml", "base_image: alpine:3.18", "base_image: alpine:3.19")
+	result := mustValidate(t, examples.LoadRepo(t, examples.Minimal))
+	wantBumps(t, bumps(t, examples.LoadRepo(t, examples.Minimal)), "base 1.0.2→1.0.3", "base_app 1.0.2→1.0.3")
+	if got := result.UpdatesRequired["main/base"].Reason; got != "its base_image changed in examples/minimal/config.yaml" {
+		t.Errorf("base reason = %q", got)
 	}
+
+	// Once fixed, the bumped versions are not a change that needs another bump.
+	fix(t, examples.Minimal)
+	wantBumps(t, bumps(t, examples.LoadRepo(t, examples.Minimal)))
+}
+
+// The same holds in a --sources file (args here).
+func TestCheck_EntryChangeInSourcesFile(t *testing.T) {
+	r := examples.Repo(t, examples.MultiSource)
+	r.Replace("examples/multisource/services.yaml", `GO_VERSION: "1.23.5"`, `GO_VERSION: "1.23.6"`)
+	wantBumps(t, bumps(t, examples.LoadRepo(t, examples.MultiSource)),
+		"api-base 1.0.2→1.0.3", "api-base_api 1.0.2→1.0.3", "api-base_worker 1.0.2→1.0.3")
+}
+
+// A global setting that changes the images (labels here) needs a bump of every
+// image, in every source.
+func TestCheck_GlobalSettingNeedsBump(t *testing.T) {
+	r := examples.Repo(t, examples.MultiSource)
+	r.Replace("examples/multisource/config.yaml", "project: multisource-example", "project: renamed")
+	result := mustValidate(t, examples.LoadRepo(t, examples.MultiSource))
+	wantBumps(t, bumps(t, examples.LoadRepo(t, examples.MultiSource)),
+		"web-base 1.0.2→1.0.3", "web-base_site 1.0.2→1.0.3", "web-base_admin 1.0.2→1.0.3",
+		"api-base 1.0.2→1.0.3", "api-base_api 1.0.2→1.0.3", "api-base_worker 1.0.2→1.0.3")
+	if got := result.UpdatesRequired["services/api-base"].Reason; got != "config.labels changed in examples/multisource/config.yaml" {
+		t.Errorf("api-base reason = %q", got)
+	}
+}
+
+// Where images go (push, registry) and how arbor runs (task_timeout, workers)
+// don't change what is in them: no bump.
+func TestCheck_DeliveryAndCommandSettingsNeedNoBump(t *testing.T) {
+	r := examples.Repo(t, examples.MultiArch)
+	r.Replace("examples/multiarch/config.yaml", "push: true", "push: false")
+	r.Replace("examples/multiarch/config.yaml", "owner: myorg", "owner: otherorg")
+	r.Replace("examples/multiarch/config.yaml", "workers: 4", "workers: 8\n  task_timeout: 1h")
+	wantBumps(t, bumps(t, examples.LoadRepo(t, examples.MultiArch)))
+}
+
+// Two images with the same key under different parents are different images
+// (ubuntu_app, alpine_app): a change to their shared Dockerfile bumps each one
+// from its own version, and --fix writes each bump to its own entry.
+func TestFix_SameKeyUnderTwoParents(t *testing.T) {
+	r := testutil.NewRepo(t, "master")
+	r.Write("config.yaml", "config:\n  registry:\n    owner: test\n"+
+		"images:\n"+
+		"  ubuntu:\n    version: 1.0.1\n    base_image: ubuntu:22.04\n    images:\n      app:\n        version: 1.0.1\n"+
+		"  alpine:\n    version: 1.0.1\n    base_image: alpine:3.20\n    images:\n      app:\n        version: 2.0.0\n")
+	r.Write("src/Dockerfile.ubuntu", "ARG BASE\nFROM ${BASE}\n")
+	r.Write("src/Dockerfile.alpine", "ARG BASE\nFROM ${BASE}\n")
+	r.Write("src/Dockerfile.app", "ARG BASE\nFROM ${BASE}\n")
+	r.Commit("init")
+	r.Git("checkout", "-q", "-b", "feature")
+	r.Append("src/Dockerfile.app", "RUN echo changed\n")
+
+	cfg := examples.LoadFrom(t, "config.yaml")
+	wantBumps(t, bumps(t, cfg), "ubuntu_app 1.0.1→1.0.2", "alpine_app 2.0.0→2.0.1")
+	if err := NewValidator(cfg).Apply(mustValidate(t, cfg)); err != nil {
+		t.Fatal(err)
+	}
+	want := "config:\n  registry:\n    owner: test\n" + "images:\n" +
+		"  ubuntu:\n    version: 1.0.1\n    base_image: ubuntu:22.04\n    images:\n      app:\n        version: 1.0.2\n" +
+		"  alpine:\n    version: 1.0.1\n    base_image: alpine:3.20\n    images:\n      app:\n        version: 2.0.1\n"
+	if got := r.Read("config.yaml"); got != want {
+		t.Errorf("config after --fix:\n%s\nwant:\n%s", got, want)
+	}
+	wantBumps(t, bumps(t, examples.LoadFrom(t, "config.yaml")))
 }

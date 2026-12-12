@@ -164,3 +164,31 @@ func TestShowFile(t *testing.T) {
 		t.Fatalf("ShowFile(missing) error = %v, want os.ErrNotExist", err)
 	}
 }
+
+// Changed files are relative to the client's working directory, however deep
+// in the repository it is: inside it as is, outside it with "../".
+func TestChangedSince_RelativeToWorkDir(t *testing.T) {
+	r := newRepo(t, "master")
+	r.Write("sub/dir/b.txt", "one\n")
+	r.Commit("add b")
+	r.Git("checkout", "-q", "-b", "feature")
+	r.Append("a.txt", "two\n")
+	r.Append("sub/dir/b.txt", "two\n")
+	r.Write("sub/dir/new.txt", "untracked\n")
+
+	for dir, want := range map[string][]string{
+		r.Dir:                     {"a.txt", "sub/dir/b.txt", "sub/dir/new.txt"},
+		r.Dir + "/sub":            {"../a.txt", "dir/b.txt", "dir/new.txt"},
+		r.Dir + "/sub/dir":        {"../../a.txt", "b.txt", "new.txt"},
+		r.Dir + "/sub/dir/../dir": {"../../a.txt", "b.txt", "new.txt"},
+	} {
+		_, files, err := NewClient(dir).ChangedSince("")
+		if err != nil {
+			t.Fatalf("ChangedSince from %s: %v", dir, err)
+		}
+		slices.Sort(files)
+		if !slices.Equal(files, want) {
+			t.Errorf("ChangedSince from %s = %v, want %v", dir, files, want)
+		}
+	}
+}

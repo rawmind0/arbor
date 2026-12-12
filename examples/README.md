@@ -1,7 +1,7 @@
 # Examples
 
 Each folder is a self-contained use case: a `config.yaml` plus the plain
-`src/Dockerfile.<name>` files it builds (or `src/<name>/Dockerfile`, with the
+`src/Dockerfile.<key>` files it builds (or `src/<key>/Dockerfile`, with the
 files it copies next to it; each build's context is its Dockerfile's folder). Every Dockerfile starts with `ARG BASE`
 and builds `FROM ${BASE}`; arbor passes each child its parent's tag (and each
 root its `base_image`) as `--build-arg BASE=...`, so the same files also build
@@ -21,6 +21,10 @@ make example-build    EXAMPLE=hierarchy DRY=1   # simulate instead
 
 Each folder's extra source files are auto-loaded via `--sources`, so `multisource`
 picks up its second stack automatically.
+
+Images are named after their place in the hierarchy (`ubuntu` → `nodejs` →
+`frontend` is `ubuntu_nodejs_frontend`), and each config's `dockerfiles` is
+relative to the config file, so the examples run from any directory.
 
 | Use case      | Demonstrates |
 |---------------|--------------|

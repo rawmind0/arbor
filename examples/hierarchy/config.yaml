@@ -3,8 +3,9 @@ config:
   workers: 4
   architectures:
     - linux/amd64
-  dockerfiles: examples/hierarchy/src
-  # Owner namespaces every image tag (acme/ubuntu:..., acme/nodejs:...), locally
+  dockerfiles: src
+  # Owner namespaces every image tag (acme/ubuntu:..., acme/ubuntu_nodejs:...: a
+  # child's name is its parent's name, "_" and its own key), locally
   # and when pushed. Without push every image is loaded into the local image
   # store (docker buildx build --load), where its children find it.
   registry:
@@ -28,31 +29,31 @@ config:
 #     a change to it changes only the images whose Dockerfile mentions it
 images:
   ubuntu:
-    version: 22.04.1
+    version: 22.04.2
     base_image: ubuntu:22.04
     labels:
       layer: os
     images:
       # Node runtime: FROM ubuntu, installs Node ${NODE_VERSION}.
       nodejs:
-        version: 20.0.1
+        version: 20.0.2
         args:
           NODE_VERSION: "20"
         labels:
           layer: runtime
         images:
           frontend:            # FROM nodejs; copies frontend/static/
-            version: 1.0.1
+            version: 1.0.2
             dockerfile: frontend/Dockerfile
             labels:
               layer: app
           backend:             # FROM nodejs
-            version: 1.0.1
+            version: 1.0.2
             labels:
               layer: app
       # The same Dockerfile as nodejs, built with another Node version.
       nodejs22:
-        version: 22.0.0
+        version: 22.0.1
         dockerfile: Dockerfile.nodejs
         args:
           NODE_VERSION: "22"
@@ -60,24 +61,24 @@ images:
           layer: runtime
       # Go runtime: FROM ubuntu, installs Go ${GO_VERSION} per architecture.
       golang:
-        version: 1.23.6
+        version: 1.23.7
         args:
           GO_VERSION: "1.23.5"
         labels:
           layer: runtime
         images:
           worker:              # FROM golang
-            version: 1.0.1
+            version: 1.0.2
             labels:
               layer: app
       # Multi-stage: compiled in a golang:1.23 stage, shipped on ubuntu.
       api:
-        version: 1.0.0
+        version: 1.0.1
         dockerfile: api/Dockerfile
         labels:
           layer: app
   # A second root, without base_image: its Dockerfile has a fixed FROM.
   tools:
-    version: 1.0.0
+    version: 1.0.1
     labels:
       layer: tools

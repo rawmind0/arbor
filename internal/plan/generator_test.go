@@ -1,10 +1,12 @@
 package plan
 
 import (
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rawmind0/arbor/internal/builder"
 	"github.com/rawmind0/arbor/test/examples"
@@ -25,8 +27,9 @@ func commandNames(p *BuildPlan) map[string][]string {
 	return out
 }
 
-// Changed-only plans cover every source: only the changed images and their
-// dependents, in build order, each in its own source's queue.
+// Changed-only plans cover every source: the changed images and their
+// dependents, in build order, each in its own source's queue, plus the
+// unchanged parents they build FROM, built only if missing.
 func TestGenerateChanged_PerSource(t *testing.T) {
 	cfg := examples.Load(t, "multisource")
 	cfg.Config.Mode = string(builder.ModeMock)
@@ -39,16 +42,83 @@ func TestGenerateChanged_PerSource(t *testing.T) {
 	}
 	got := commandNames(p)
 	want := map[string][]string{
-		"main":     {"web-base", "admin", "site"},
-		"services": {"api"},
+		"main":     {"web-base", "web-base_admin", "web-base_site"},
+		"services": {"api-base", "api-base_api"},
 	}
 	for id, names := range want {
 		if !slices.Equal(got[id], names) {
 			t.Errorf("queue %s = %v, want %v", id, got[id], names)
 		}
 	}
-	if len(got) != len(want) || p.Metadata.TotalImages != 4 || !p.Metadata.ChangedOnly {
+	if len(got) != len(want) || p.Metadata.TotalImages != 5 || !p.Metadata.ChangedOnly {
 		t.Errorf("queues = %v, total = %d, changedOnly = %v", got, p.Metadata.TotalImages, p.Metadata.ChangedOnly)
+	}
+
+	// Every child depends on its parent's command; api-base is unchanged, so
+	// it is built only if missing (the dry-run checks of the docker builder).
+	dependsOn, conditional := map[string]string{}, map[string]bool{}
+	for _, q := range p.Queues {
+		for _, c := range q.Commands {
+			dependsOn[c.ImageName] = c.DependsOn
+			conditional[c.ImageName] = len(c.OnlyIfMissing) > 0
+		}
+	}
+	wantDeps := map[string]string{
+		"web-base": "", "web-base_admin": "acme/web-base:1.0.2", "web-base_site": "acme/web-base:1.0.2",
+		"api-base": "", "api-base_api": "acme/api-base:1.0.2",
+	}
+	if !maps.Equal(dependsOn, wantDeps) {
+		t.Errorf("depends_on = %v, want %v", dependsOn, wantDeps)
+	}
+	wantConditional := map[string]bool{
+		"web-base": false, "web-base_admin": false, "web-base_site": false, "api-base": true, "api-base_api": false,
+	}
+	if !maps.Equal(conditional, wantConditional) {
+		t.Errorf("built only if missing = %v, want %v", conditional, wantConditional)
+	}
+}
+
+// A deep changed image needs its whole chain of unchanged ancestors, each
+// built only if missing, with each builder's checks (local, then registry).
+// A full plan has no conditional image.
+func TestGenerateChanged_NeededParents(t *testing.T) {
+	cfg := examples.Load(t, examples.Hierarchy)
+	cfg.Sources["main"].Images["ubuntu"].Images["nodejs"].Images["frontend"].Changed = true
+	for builderName, want := range map[string][]string{
+		"docker":  {"docker image inspect acme/ubuntu:22.04.2", "docker buildx imagetools inspect acme/ubuntu:22.04.2"},
+		"podman":  {"podman manifest exists acme/ubuntu:22.04.2", "podman manifest inspect docker://acme/ubuntu:22.04.2"},
+		"buildah": {"buildah manifest inspect acme/ubuntu:22.04.2", "buildah manifest inspect docker://acme/ubuntu:22.04.2"},
+	} {
+		cfg.Config.Builder = builderName
+		p, err := NewGenerator(cfg).GenerateChanged()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		checks := map[string][]string{}
+		for _, c := range p.Queues[0].Commands {
+			names = append(names, c.ImageName)
+			for _, s := range c.OnlyIfMissing {
+				checks[c.ImageName] = append(checks[c.ImageName], strings.Join(s.Args, " "))
+			}
+		}
+		if want := []string{"ubuntu", "ubuntu_nodejs", "ubuntu_nodejs_frontend"}; !slices.Equal(names, want) {
+			t.Errorf("%s: plan = %v, want %v", builderName, names, want)
+		}
+		if !slices.Equal(checks["ubuntu"], want) || len(checks["ubuntu_nodejs"]) != 2 || len(checks["ubuntu_nodejs_frontend"]) != 0 {
+			t.Errorf("%s: checks = %v", builderName, checks)
+		}
+	}
+
+	cfg.Config.Builder = "docker"
+	full, err := NewGenerator(cfg).Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range full.Queues[0].Commands {
+		if len(c.OnlyIfMissing) > 0 {
+			t.Errorf("full plan: %s is conditional", c.ImageName)
+		}
 	}
 }
 
@@ -88,7 +158,7 @@ func TestGenerate_DoesNotMutateImageArgs(t *testing.T) {
 	}
 }
 
-// Push (multiarch example), after login: every image, single-arch (agent,
+// Push (multiarch example), after the login: every image, single-arch (agent,
 // amd64 only, and its child) or multi-arch, is one buildx build that pushes.
 func TestGenerate_Push(t *testing.T) {
 	cfg := examples.Load(t, "multiarch")
@@ -96,14 +166,14 @@ func TestGenerate_Push(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Login) == 0 {
-		t.Error("expected plan.Login to be set when pushing")
+	if len(p.Login) != 1 {
+		t.Errorf("login = %v, want one login step", p.Login)
 	}
 	for _, c := range p.Queues[0].Commands {
 		if len(c.Steps) != 1 {
 			t.Fatalf("%s: want 1 step, got %v", c.ImageName, c.Steps)
 		}
-		build := strings.Join(c.Steps[0], " ")
+		build := strings.Join(c.Steps[0].Args, " ")
 		for _, w := range []string{"docker buildx build", "--platform " + c.Architecture, "-t " + c.ImageTag, "--push"} {
 			if !strings.Contains(build, w) {
 				t.Errorf("%s: %q missing %q", c.ImageName, build, w)
@@ -113,7 +183,8 @@ func TestGenerate_Push(t *testing.T) {
 }
 
 // Without push the same images, multi-arch ones too, build their own platforms
-// into the local image store (--load), with no login or push.
+// into the local image store (--load), not pushed. The login stays (to the
+// configured registry): a build may pull a parent from it.
 func TestGenerate_NoPushBuildsAllArches(t *testing.T) {
 	cfg := examples.Load(t, "multiarch")
 	cfg.Config.Push = false
@@ -121,11 +192,11 @@ func TestGenerate_NoPushBuildsAllArches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Login) != 0 {
-		t.Error("non-push plan should have no login")
+	if len(p.Login) != 1 || !strings.HasSuffix(strings.Join(p.Login[0].Args, " "), "--password-stdin registry.example.com") {
+		t.Errorf("login = %v, want the login to registry.example.com", p.Login)
 	}
 	for _, c := range p.Queues[0].Commands {
-		s := strings.Join(c.Steps[0], " ")
+		s := strings.Join(c.Steps[0].Args, " ")
 		if len(c.Steps) != 1 || !strings.Contains(s, "--platform "+c.Architecture) || !strings.Contains(s, "--load") || strings.Contains(s, "--push") {
 			t.Errorf("%s: want one build for %s, loaded and not pushed: %v", c.ImageName, c.Architecture, c.Steps)
 		}
@@ -136,7 +207,7 @@ func TestGenerate_NoPushBuildsAllArches(t *testing.T) {
 // first commit) the plan has no git info and images no revision label.
 func TestGenerate_NoRevisionWithoutCommit(t *testing.T) {
 	examples.Files(t, map[string]string{
-		"config.yaml":         "images:\n  base:\n    version: 1.0.0\n",
+		"config.yaml":         "config:\n  registry:\n    owner: test\nimages:\n  base:\n    version: 1.0.1\n",
 		"src/Dockerfile.base": "FROM alpine:3.20\n",
 	})
 	cfg := examples.LoadFrom(t, "config.yaml")
@@ -172,9 +243,12 @@ func TestGenerate_GitInfo(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := GitInfo{Branch: "feature", Commit: head, IsClean: !dirty}
+		want := GitInfo{Branch: "feature", Commit: head, IsClean: !dirty, BaseRef: "master"}
 		if p.Metadata.GitInfo == nil || *p.Metadata.GitInfo != want {
 			t.Errorf("dirty=%v: git info = %+v, want %+v", dirty, p.Metadata.GitInfo, want)
+		}
+		if want := "examples/minimal/config.yaml"; p.Metadata.ConfigFile != want {
+			t.Errorf("config file = %q, want %q", p.Metadata.ConfigFile, want)
 		}
 		label := head
 		if dirty {
@@ -184,6 +258,30 @@ func TestGenerate_GitInfo(t *testing.T) {
 			if c.Labels[RevisionLabel] != label {
 				t.Errorf("dirty=%v: %s %s = %q, want %q", dirty, c.ImageName, RevisionLabel, c.Labels[RevisionLabel], label)
 			}
+		}
+	}
+}
+
+// The same config always gives the same plan, byte for byte (apart from the
+// generation time): saved plans and `--format commands` are reproducible.
+func TestGenerate_Deterministic(t *testing.T) {
+	cfg := examples.Load(t, examples.Hierarchy)
+	render := func() string {
+		p, err := NewGenerator(cfg).Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Metadata.Generated = time.Time{}
+		var buf strings.Builder
+		if err := NewFormatter(p, &buf).Format("yaml"); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	first := render()
+	for i := 0; i < 20; i++ {
+		if got := render(); got != first {
+			t.Fatalf("run %d produced another plan:\n%s\nfirst:\n%s", i, got, first)
 		}
 	}
 }

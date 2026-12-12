@@ -2,7 +2,9 @@ config:
   builder: docker
   architectures:
     - linux/amd64
-  dockerfiles: examples/minimal/src
+  dockerfiles: src
+  registry:
+    owner: acme                # namespace of every image tag (required)
   labels:
     project: minimal-example
 
@@ -12,12 +14,12 @@ config:
 # (base first, then app — two graph levels). Only the root sets base_image.
 images:
   base:
-    version: 1.0.1
+    version: 1.0.2
     base_image: alpine:3.18
     labels:
       layer: base
     images:
       app: # FROM base — inherits everything above
-        version: 1.0.1
+        version: 1.0.2
         labels:
           layer: app

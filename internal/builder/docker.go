@@ -22,7 +22,7 @@ func NewDocker() *Docker {
 // `FROM name:version` resolves locally. opts.SBOM adds an SBOM attestation per
 // platform (--sbom=true). A --load of several platforms or of an SBOM needs the
 // containerd image store (see ContainerdImageStore).
-func (d *Docker) BuildSteps(opts BuildOptions) [][]string {
+func (d *Docker) BuildSteps(opts BuildOptions) []Step {
 	build := NewCommandBuilder(BuilderDocker, "buildx").AddParam("build")
 	build.AddParamValue("--platform", strings.Join(opts.Platforms, ","))
 	build.AddParamValue("-t", opts.ImageTag)
@@ -32,24 +32,25 @@ func (d *Docker) BuildSteps(opts BuildOptions) [][]string {
 		build.AddParam("--load")
 	}
 	build.AddFlag("--sbom=true", opts.SBOM)
-	return [][]string{addCommon(build, opts)}
+	return []Step{{Args: addCommon(build, opts)}}
 }
 
-// LoginCommand authenticates to the registry using credentials from the
-// REGISTRY_USERNAME / REGISTRY_PASSWORD environment variables (password via
-// stdin so it never appears on argv).
-func (d *Docker) LoginCommand(url string) []string {
+// AvailableSteps checks tag in the local image store, then in the registry.
+func (d *Docker) AvailableSteps(tag string) []Step {
+	return []Step{
+		{Args: []string{BuilderDocker, "image", "inspect", tag}},
+		{Args: []string{BuilderDocker, "buildx", "imagetools", "inspect", tag}},
+	}
+}
+
+// LoginCommand logs docker in to url (see loginCommand).
+func (d *Docker) LoginCommand(url string) Step {
 	return loginCommand(BuilderDocker, url)
-}
-
-// IsAvailable checks if docker is available
-func (d *Docker) IsAvailable() bool {
-	return exec.Command(BuilderDocker, "--version").Run() == nil
 }
 
 // Validate checks that docker, its daemon and the buildx plugin are usable.
 func (d *Docker) Validate() error {
-	if !d.IsAvailable() {
+	if exec.Command(BuilderDocker, "--version").Run() != nil {
 		return fmt.Errorf("docker is not available in PATH")
 	}
 	if err := exec.Command(BuilderDocker, "info").Run(); err != nil {
@@ -59,16 +60,6 @@ func (d *Docker) Validate() error {
 		return fmt.Errorf("docker buildx is not available")
 	}
 	return nil
-}
-
-// Name returns the builder name
-func (d *Docker) Name() string {
-	return BuilderDocker
-}
-
-// Version returns the docker version
-func (d *Docker) Version() (string, error) {
-	return execVersion(BuilderDocker)
 }
 
 // containerdSnapshotter is the DriverStatus driver-type of the containerd image
@@ -102,34 +93,28 @@ func usesContainerdStore(driverStatus []byte) (bool, error) {
 }
 
 // addCommon appends the parameters shared by every builder: the Dockerfile,
-// build args, labels, extra args, and the build context (added last, as a
-// positional argument). The caller adds platform/tag/output flags.
+// build args, labels, and the build context (added last, as a positional
+// argument). The caller adds platform/tag/output flags.
 func addCommon(build *CommandBuilder, opts BuildOptions) []string {
 	build.AddParamValue("-f", opts.DockerfilePath)
 	build.AddMap("--build-arg", opts.BuildArgs)
 	build.AddMap("--label", opts.Labels)
-	build.AddExtra(opts.ExtraArgs)
 	build.AddParam(opts.BuildContext)
 	return build.Build()
 }
 
-// loginCommand logs executable in to url with REGISTRY_USERNAME /
-// REGISTRY_PASSWORD. The password goes through stdin, written with printf "%s"
-// so it reaches login byte for byte (echo may interpret backslashes or a
-// leading "-n" and adds a newline).
-func loginCommand(executable, url string) []string {
-	return []string{
-		"sh", "-c",
-		fmt.Sprintf(`printf "%%s" "$REGISTRY_PASSWORD" | %s login -u "$REGISTRY_USERNAME" --password-stdin %s`,
-			executable, url),
+// loginCommand logs executable in to url (Docker Hub when empty) with
+// REGISTRY_USERNAME / REGISTRY_PASSWORD. The password goes through stdin,
+// written with printf "%s" so it reaches login byte for byte (echo may
+// interpret backslashes or a leading "-n" and adds a newline). Without
+// REGISTRY_USERNAME it logs in nothing: the credentials already configured
+// (a docker login done before, a credential helper, a CI login step) are used.
+func loginCommand(executable, url string) Step {
+	if url != "" {
+		url = " " + ShellQuote(url)
 	}
-}
-
-// execVersion returns `<executable> --version`, trimmed.
-func execVersion(executable string) (string, error) {
-	output, err := exec.Command(executable, "--version").Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(output)), nil
+	script := `if [ -z "${REGISTRY_USERNAME:-}" ]; then ` +
+		`echo "REGISTRY_USERNAME is not set: using the registry credentials already configured"; exit 0; fi; ` +
+		fmt.Sprintf(`printf "%%s" "$REGISTRY_PASSWORD" | %s login -u "$REGISTRY_USERNAME" --password-stdin%s`, executable, url)
+	return Step{Args: []string{"sh", "-c", script}}
 }

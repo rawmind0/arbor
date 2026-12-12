@@ -24,7 +24,7 @@
 🔑 REGISTRY LOGIN
 ────────────────
 {{- range .Login}}
-  {{shell .}}
+  {{step .}}
 {{- end}}
 {{end}}
 🎯 EXECUTION QUEUES
@@ -65,10 +65,11 @@
         {{$k}}={{$v}}
 {{- end}}
 {{- end}}
+{{- if .OnlyIfMissing}}
+      Only if not available: {{checks .OnlyIfMissing}}
+{{- end}}
 {{- range .Steps}}
-      Step:     {{shell .}}
-{{- else}}
-      Command:  {{shell .Command}}
+      Step:     {{step .}}
 {{- end}}
 {{- end}}
 {{- end}}

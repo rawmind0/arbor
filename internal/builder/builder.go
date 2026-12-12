@@ -9,72 +9,45 @@ import (
 type BuilderMode string
 
 const (
-	// Builder modes
 	ModeNormal    BuilderMode = "normal"     // Use real builder (default)
-	ModeMock      BuilderMode = "mock"       // Use mock wrapper (no errors)
-	ModeMockError BuilderMode = "mock-error" // Use mock wrapper with errors
+	ModeMock      BuilderMode = "mock"       // Dry run: print each command instead of running it
+	ModeMockError BuilderMode = "mock-error" // Dry run with simulated failures (about half the images)
 )
 
 // Builder name constants
 const (
-	BuilderDocker    = "docker"
-	BuilderPodman    = "podman"
-	BuilderBuildah   = "buildah"
-	BuilderMock      = "mock"
-	BuilderMockError = "mock-error"
+	BuilderDocker  = "docker"
+	BuilderPodman  = "podman"
+	BuilderBuildah = "buildah"
 )
 
-// GetBuilder returns a builder instance based on the name and mode
+// SupportedBuilders lists the builders config.builder may name.
+var SupportedBuilders = []string{BuilderDocker, BuilderPodman, BuilderBuildah}
+
+// GetBuilder returns the builder name (case-insensitive) in mode: the real one,
+// or wrapped for a dry run.
 func GetBuilder(name string, mode BuilderMode) (Builder, error) {
-	// Normalize the builder name
-	name = strings.ToLower(strings.TrimSpace(name))
-
-	// Default mode to normal if empty
-	if mode == "" {
-		mode = ModeNormal
-	}
-
-	// Create the real builder
-	var realBuilder Builder
-
-	switch name {
+	var real Builder
+	switch strings.ToLower(strings.TrimSpace(name)) {
 	case BuilderDocker:
-		realBuilder = NewDocker()
+		real = NewDocker()
 	case BuilderPodman:
-		realBuilder = NewBuildah(BuilderPodman)
+		real = NewBuildah(BuilderPodman)
 	case BuilderBuildah:
-		realBuilder = NewBuildah(BuilderBuildah)
-	case BuilderMock:
-		// Legacy: direct mock request gets mock wrapper around docker
-		realBuilder = NewDocker()
-		mode = ModeMock // Force mock mode
-	case BuilderMockError:
-		// Legacy: direct mock-error request gets mock wrapper around docker
-		realBuilder = NewDocker()
-		mode = ModeMockError // Force mock mode
+		real = NewBuildah(BuilderBuildah)
 	default:
-		return nil, fmt.Errorf("unsupported builder: %s", name)
+		return nil, fmt.Errorf("unsupported builder %q (supported: %s)", name, strings.Join(SupportedBuilders, ", "))
 	}
 
-	// Wrap in mock if requested
 	switch mode {
+	case "", ModeNormal:
+		return real, nil
 	case ModeMock:
-		return &MockBuilder{
-			ErrorRate:   0,
-			BuilderName: BuilderMock,
-			RealBuilder: realBuilder,
-		}, nil
+		return &MockBuilder{RealBuilder: real}, nil
 	case ModeMockError:
-		return &MockBuilder{
-			ErrorRate:   0.5,
-			BuilderName: BuilderMockError,
-			RealBuilder: realBuilder,
-		}, nil
-	case ModeNormal:
-		return realBuilder, nil
+		return &MockBuilder{RealBuilder: real, Fail: true}, nil
 	default:
-		// Unknown mode, default to normal
-		return realBuilder, nil
+		return nil, fmt.Errorf("unknown builder mode %q", mode)
 	}
 }
 
@@ -82,9 +55,4 @@ func GetBuilder(name string, mode BuilderMode) (Builder, error) {
 func IsBuilderSupported(name string) bool {
 	_, err := GetBuilder(name, ModeNormal)
 	return err == nil
-}
-
-// GetSupportedBuilders returns a list of supported builders
-func GetSupportedBuilders() []string {
-	return []string{BuilderDocker, BuilderPodman, BuilderBuildah, BuilderMock, BuilderMockError}
 }

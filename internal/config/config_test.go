@@ -2,8 +2,10 @@ package config_test
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rawmind0/arbor/internal/builder"
 	"github.com/rawmind0/arbor/internal/config"
@@ -16,17 +18,22 @@ func TestLoad_Example(t *testing.T) {
 	cfg := examples.Load(t, examples.Hierarchy)
 
 	if cfg.Config.Workers != 4 || cfg.Config.Registry.Owner != "acme" ||
-		cfg.Config.Dockerfiles != "examples/hierarchy/src" || cfg.Config.Labels["project"] != "hierarchy-example" {
+		cfg.Config.Dockerfiles != "src" || cfg.Config.Labels["project"] != "hierarchy-example" {
 		t.Errorf("file settings not kept: %+v", cfg.Config)
+	}
+	// dockerfiles is relative to the config file (examples/hierarchy/config.yaml).
+	if got := cfg.DockerfilesDir(); got != "examples/hierarchy/src" {
+		t.Errorf("DockerfilesDir() = %q, want examples/hierarchy/src", got)
 	}
 	if ids := cfg.SourceIDs(); len(ids) != 1 || ids[0] != config.MainSource {
 		t.Fatalf("sources = %v, want [main]", ids)
 	}
 	frontend := cfg.Sources[config.MainSource].Images["ubuntu"].Images["nodejs"].Images["frontend"]
 	checks := []struct{ what, got, want string }{
-		{"name", frontend.Name, "frontend"},
-		{"parent", frontend.Parent, "nodejs"},
-		{"dockerfile", frontend.GetDockerfilePath(cfg.Config.Dockerfiles), "examples/hierarchy/src/frontend/Dockerfile"},
+		{"key", frontend.Key, "frontend"},
+		{"name", frontend.Name, "ubuntu_nodejs_frontend"},
+		{"parent", frontend.Parent, "ubuntu_nodejs"},
+		{"dockerfile", frontend.GetDockerfilePath(cfg.DockerfilesDir()), "examples/hierarchy/src/frontend/Dockerfile"},
 		{"architectures", strings.Join(frontend.Architectures, ","), "linux/amd64"},
 	}
 	for _, c := range checks {
@@ -50,10 +57,10 @@ func TestLoad_DockerfileAndContext(t *testing.T) {
 		{ubuntu.Images["nodejs22"], "examples/hierarchy/src/Dockerfile.nodejs", "examples/hierarchy/src"}, // shared
 		{ubuntu.Images["api"], "examples/hierarchy/src/api/Dockerfile", "examples/hierarchy/src/api"},     // subfolder
 	} {
-		if got := tt.img.GetDockerfilePath(cfg.Config.Dockerfiles); got != tt.dockerfile {
+		if got := tt.img.GetDockerfilePath(cfg.DockerfilesDir()); got != tt.dockerfile {
 			t.Errorf("%s dockerfile = %q, want %q", tt.img.Name, got, tt.dockerfile)
 		}
-		if got := tt.img.GetBuildContext(cfg.Config.Dockerfiles); got != tt.context {
+		if got := tt.img.GetBuildContext(cfg.DockerfilesDir()); got != tt.context {
 			t.Errorf("%s build context = %q, want %q", tt.img.Name, got, tt.context)
 		}
 	}
@@ -102,6 +109,9 @@ func TestLoadConfig_Errors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
+			if tt.file == "unreadable.yaml" && os.Geteuid() == 0 {
+				t.Skip("root reads files regardless of their permissions")
+			}
 			if _, err := config.LoadConfig(tt.file, nil); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("LoadConfig(%s) = %v, want an error containing %q", tt.file, err, tt.wantErr)
 			}
@@ -109,9 +119,14 @@ func TestLoadConfig_Errors(t *testing.T) {
 	}
 }
 
-// An empty file is a valid config with nothing to build.
+// An empty file is not a config: the owner is required. With it, a config
+// without images is valid and has nothing to build.
 func TestLoadConfig_Empty(t *testing.T) {
-	cfg := examples.Files(t, map[string]string{"config.yaml": ""})
+	examples.Write(t, map[string]string{"config.yaml": ""})
+	if _, err := config.LoadConfig("config.yaml", nil); err == nil || !strings.Contains(err.Error(), "config.registry.owner is required") {
+		t.Errorf("empty file: error = %v, want the owner requirement", err)
+	}
+	cfg := examples.Files(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\n"})
 	if ids := cfg.SourceIDs(); len(ids) != 0 {
 		t.Errorf("sources = %v, want none", ids)
 	}
@@ -132,7 +147,7 @@ func TestValidateBuilder(t *testing.T) {
 	}
 
 	for _, name := range []string{"nonexistent", "kaniko"} {
-		examples.Write(t, map[string]string{"config.yaml": "config:\n  builder: " + name + "\n"})
+		examples.Write(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\n  builder: " + name + "\n"})
 		_, err := config.LoadConfig("config.yaml", nil)
 		if err == nil || !strings.Contains(err.Error(), "unsupported builder") {
 			t.Errorf("builder %s: LoadConfig() error = %v, want unsupported builder", name, err)
@@ -148,10 +163,33 @@ func TestValidateSBOM(t *testing.T) {
 		t.Error("multiarch example: sbom = false, want true")
 	}
 	for _, name := range []string{builder.BuilderPodman, builder.BuilderBuildah} {
-		examples.Write(t, map[string]string{"config.yaml": "config:\n  builder: " + name + "\n  sbom: true\n"})
+		examples.Write(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\n  builder: " + name + "\n  sbom: true\n"})
 		_, err := config.LoadConfig("config.yaml", nil)
 		if err == nil || !strings.Contains(err.Error(), "sbom is only supported with the docker builder") {
 			t.Errorf("builder %s: LoadConfig() error = %v, want sbom docker-only", name, err)
 		}
+	}
+}
+
+// task_timeout defaults to 30m (multi-arch builds under emulation are slow); a
+// configured value is used as is.
+func TestTaskTimeout(t *testing.T) {
+	cfg := examples.Files(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\nimages: {}\n"})
+	if got := cfg.GetTaskTimeout(); got != 30*time.Minute {
+		t.Errorf("default task timeout = %s, want 30m", got)
+	}
+	cfg = examples.Files(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\n  task_timeout: 45m\nimages: {}\n"})
+	if got := cfg.GetTaskTimeout(); got != 45*time.Minute {
+		t.Errorf("task timeout = %s, want 45m", got)
+	}
+}
+
+// Without architectures anywhere, images are built for Linux on the CPU arbor
+// runs on (never for the host OS, e.g. darwin, which has no images).
+func TestDefaultPlatform(t *testing.T) {
+	cfg := examples.Files(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\nimages:\n  app:\n    version: 1.0.0\n"})
+	want := "linux/" + runtime.GOARCH
+	if got := strings.Join(cfg.Sources[config.MainSource].Images["app"].Architectures, ","); got != want {
+		t.Errorf("architectures = %s, want %s", got, want)
 	}
 }

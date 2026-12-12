@@ -18,7 +18,7 @@ func TestUpdateVersions_OnlyVersionValues(t *testing.T) {
 	path := dir + "/config.yaml"
 	before := read(t, path)
 
-	if err := config.UpdateVersions(path, map[string]string{"nodejs": "20.0.2", "worker": "1.0.2"}); err != nil {
+	if err := config.UpdateVersions(path, map[string]string{"ubuntu_nodejs": "20.0.2", "ubuntu_golang_worker": "1.0.2"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -28,6 +28,24 @@ func TestUpdateVersions_OnlyVersionValues(t *testing.T) {
 		"          worker:              # FROM golang\n            version: 1.0.2", 1)
 	if got := read(t, path); got != want {
 		t.Errorf("file after update:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// An image is named by its place in the hierarchy: two images with the same key
+// under different parents are different images, and only the named one changes.
+func TestUpdateVersions_SameKeyUnderTwoParents(t *testing.T) {
+	path := t.TempDir() + "/config.yaml"
+	testutil.WriteFile(t, path, "images:\n"+
+		"  ubuntu:\n    version: 1.0.0\n    images:\n      app:\n        version: 1.0.0\n"+
+		"  alpine:\n    version: 1.0.0\n    images:\n      app:\n        version: 2.0.0\n")
+	if err := config.UpdateVersions(path, map[string]string{"alpine_app": "2.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	want := "images:\n" +
+		"  ubuntu:\n    version: 1.0.0\n    images:\n      app:\n        version: 1.0.0\n" +
+		"  alpine:\n    version: 1.0.0\n    images:\n      app:\n        version: 2.0.1\n"
+	if got := read(t, path); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
