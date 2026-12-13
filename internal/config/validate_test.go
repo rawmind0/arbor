@@ -12,7 +12,7 @@ import (
 // gives: defaults, the main source, and every derived image field.
 func TestValidate_HandBuiltConfig(t *testing.T) {
 	cfg := &config.Config{
-		Config: config.ConfigSection{Architectures: []string{"linux/arm64"}},
+		Config: config.ConfigSection{Architectures: []string{"linux/arm64"}, Registry: config.RegistryConfig{Owner: "acme"}},
 		Images: map[string]*config.ImageConfig{
 			"base": {Version: "1.0.0", BaseImage: "alpine:3.18",
 				Images: map[string]*config.ImageConfig{
@@ -25,7 +25,7 @@ func TestValidate_HandBuiltConfig(t *testing.T) {
 	}
 
 	if cfg.Config.Builder != "docker" || cfg.Config.Workers != 2 || cfg.Config.Dockerfiles != "src" ||
-		cfg.Config.Registry.Owner != "library" || cfg.Config.VersionIncrement != "patch" {
+		cfg.Config.Registry.Owner != "acme" || cfg.Config.VersionIncrement != "patch" {
 		t.Errorf("defaults not applied: %+v", cfg.Config)
 	}
 	if ids := cfg.SourceIDs(); len(ids) != 1 || ids[0] != config.MainSource {
@@ -38,7 +38,8 @@ func TestValidate_HandBuiltConfig(t *testing.T) {
 		{"base parent", base.Parent, ""},
 		{"base dockerfile", base.Dockerfile, "Dockerfile.base"},
 		{"base architectures", strings.Join(base.Architectures, ","), "linux/arm64"},
-		{"app name", app.Name, "app"},
+		{"app key", app.Key, "app"},
+		{"app name", app.Name, "base_app"}, // its parent's name, "_" and its key
 		{"app parent", app.Parent, "base"},
 		{"app dockerfile", app.Dockerfile, "custom.Dockerfile"},
 		{"app architectures", strings.Join(app.Architectures, ","), "linux/arm64"},
@@ -69,7 +70,7 @@ func TestValidateBuild_Examples(t *testing.T) {
 // Every broken image, in any source, is reported with its name and path.
 func TestValidateBuild_ReportsEveryBrokenDockerfile(t *testing.T) {
 	cfg := examples.Files(t, map[string]string{
-		"config.yaml": "images:\n  base:\n    version: 1.0.0\n    base_image: alpine:3.18\n" +
+		"config.yaml": "config:\n  registry:\n    owner: test\nimages:\n  base:\n    version: 1.0.0\n    base_image: alpine:3.18\n" +
 			"    images:\n      app:\n        version: 1.0.0\n",
 		"services.yaml":       "images:\n  api:\n    version: 1.0.0\n    base_image: alpine:3.18\n",
 		"src/Dockerfile.base": "ARG BASE=alpine:3.18\nFROM ${BASE}\n",
@@ -82,7 +83,7 @@ func TestValidateBuild_ReportsEveryBrokenDockerfile(t *testing.T) {
 	}
 	for _, want := range []string{
 		"invalid Dockerfiles",
-		`image "app" (src/Dockerfile.app): first instruction must be ` + "`ARG BASE`",
+		`image "base_app" (src/Dockerfile.app): first instruction must be ` + "`ARG BASE`",
 		`image "api" (src/Dockerfile.api): `,
 	} {
 		if !strings.Contains(err.Error(), want) {

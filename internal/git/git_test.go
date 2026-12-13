@@ -22,7 +22,6 @@ func TestNotAGitRepo(t *testing.T) {
 	}
 	queries := map[string]func() error{
 		"ChangedSince":        func() error { _, _, err := c.ChangedSince(""); return err },
-		"GetUncommittedFiles": func() error { _, err := c.GetUncommittedFiles(); return err },
 		"GetWorkingDirectory": func() error { _, err := c.GetWorkingDirectory(); return err },
 		"GetCurrentBranch":    func() error { _, err := c.GetCurrentBranch(); return err },
 		"IsCleanWorkingTree":  func() error { _, err := c.IsCleanWorkingTree(); return err },

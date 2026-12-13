@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rawmind0/arbor/internal/builder"
 )
 
 //go:embed templates/*.tmpl
@@ -20,37 +22,83 @@ var templateFS embed.FS
 // not text rendering.
 var formatTemplates = template.Must(template.New("plan").Funcs(template.FuncMap{
 	"join":    strings.Join,
-	"shell":   shellJoin,
+	"step":    stepLine,
+	"checks":  checksLine,
 	"add":     func(a, b int) int { return a + b },
-	"sub":     func(a, b int) int { return a - b },
 	"rfc3339": func(t time.Time) string { return t.Format(time.RFC3339) },
 	// commandFor finds a queue's build command by image tag (batches list tags).
 	"commandFor": func(q Queue, tag string) *BuildCommand {
-		for i := range q.Commands {
-			if q.Commands[i].ImageTag == tag {
-				return &q.Commands[i]
-			}
+		if i := commandIndex(q, tag); i >= 0 {
+			return &q.Commands[i]
 		}
 		return nil
 	},
+	"needFn":     needFn,
+	"parentNeed": parentNeed,
+	"builds":     builds,
 }).ParseFS(templateFS, "templates/*.tmpl"))
 
-// shellJoin joins a command's arguments into one shell line, single-quoting the
-// arguments the shell would otherwise split or interpret (e.g. the `sh -c`
-// script of a registry login).
-func shellJoin(args []string) string {
-	quoted := make([]string, len(args))
-	for i, a := range args {
-		quoted[i] = shellQuote(a)
+// commandIndex returns the index of the queue's command building tag, or -1.
+func commandIndex(q Queue, tag string) int {
+	for i := range q.Commands {
+		if q.Commands[i].ImageTag == tag {
+			return i
+		}
 	}
-	return strings.Join(quoted, " ")
+	return -1
 }
 
-func shellQuote(s string) string {
-	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-") == "" {
-		return s
+// builds returns the commands of a batch the commands script runs in order:
+// all but the conditional ones, which run when an image built on them calls
+// their needFn.
+func builds(q Queue, b Batch) []*BuildCommand {
+	var out []*BuildCommand
+	for _, tag := range b.Tasks {
+		if i := commandIndex(q, tag); i >= 0 && len(q.Commands[i].OnlyIfMissing) == 0 {
+			out = append(out, &q.Commands[i])
+		}
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return out
+}
+
+// needFn names the commands script's shell function for the conditional
+// command ci of queue qi (see BuildCommand.OnlyIfMissing): it checks the image
+// and builds it (after its own parent, when that one is conditional too) only
+// when an image built on it calls it, once.
+func needFn(qi, ci int) string {
+	return fmt.Sprintf("need_q%d_c%d", qi, ci)
+}
+
+// parentNeed returns the needFn of the command's parent when that parent is
+// conditional ("" otherwise): what the commands script calls before building
+// the command.
+func parentNeed(qi int, q Queue, c *BuildCommand) string {
+	if c.DependsOn == "" {
+		return ""
+	}
+	if pi := commandIndex(q, c.DependsOn); pi >= 0 && len(q.Commands[pi].OnlyIfMissing) > 0 {
+		return needFn(qi, pi)
+	}
+	return ""
+}
+
+// stepLine renders a step as a shell line; a failure of an IgnoreError step is
+// expected, so the line tolerates it (and drops its output).
+func stepLine(step builder.Step) string {
+	if step.IgnoreError {
+		return builder.ShellJoin(step.Args) + " >/dev/null 2>&1 || true"
+	}
+	return builder.ShellJoin(step.Args)
+}
+
+// checksLine renders availability checks as one shell condition that holds
+// when one of them succeeds (their output dropped).
+func checksLine(checks []builder.Step) string {
+	parts := make([]string, len(checks))
+	for i, c := range checks {
+		parts[i] = builder.ShellJoin(c.Args) + " >/dev/null 2>&1"
+	}
+	return strings.Join(parts, " || ")
 }
 
 // Formatter renders a build plan to a writer in a chosen format.

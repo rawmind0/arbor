@@ -12,8 +12,9 @@ import (
 // UpdateVersions sets the version of the named images in the YAML file at path
 // (a config file or a --sources file), changing nothing else: only the text of
 // each image's `version:` value is replaced, so comments, ordering, formatting
-// and every other value stay byte-for-byte the same. versions maps image name
-// to the new version; every named image must be defined in the file.
+// and every other value stay byte-for-byte the same. versions maps an image's
+// full name (see NameSeparator) to its new version; every named image must be
+// defined in the file.
 func UpdateVersions(path string, versions map[string]string) error {
 	if len(versions) == 0 {
 		return nil
@@ -35,13 +36,13 @@ func UpdateVersions(path string, versions map[string]string) error {
 	}
 	var edits []edit
 	found := map[string]bool{}
-	var walk func(images *yaml.Node) error
-	walk = func(images *yaml.Node) error {
+	var walk func(prefix string, images *yaml.Node) error
+	walk = func(prefix string, images *yaml.Node) error {
 		if images == nil || images.Kind != yaml.MappingNode {
 			return nil
 		}
 		for i := 0; i+1 < len(images.Content); i += 2 {
-			name, img := images.Content[i].Value, images.Content[i+1]
+			name, img := prefix+images.Content[i].Value, images.Content[i+1]
 			if version, ok := versions[name]; ok {
 				node := mappingValue(img, "version")
 				if node == nil || node.Kind != yaml.ScalarNode {
@@ -50,14 +51,14 @@ func UpdateVersions(path string, versions map[string]string) error {
 				edits = append(edits, edit{node: node, version: version})
 				found[name] = true
 			}
-			if err := walk(mappingValue(img, "images")); err != nil {
+			if err := walk(name+NameSeparator, mappingValue(img, "images")); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	if len(doc.Content) > 0 {
-		if err := walk(mappingValue(doc.Content[0], "images")); err != nil {
+		if err := walk("", mappingValue(doc.Content[0], "images")); err != nil {
 			return err
 		}
 	}

@@ -5,11 +5,11 @@ import (
 	"github.com/rawmind0/arbor/internal/logging"
 )
 
+// Set at build time by goreleaser (-X main.Version=... etc.).
 var (
-	Version  = "dev"
-	Commit   = ""
-	Date     = ""
-	Platform = "linux/amd64" // Default, will be overridden at build time
+	Version = "dev"
+	Commit  = ""
+	Date    = ""
 )
 
 func init() {
@@ -18,7 +18,6 @@ func init() {
 }
 
 func main() {
-	// Set the platform from build variable
-	cmd.SetPlatform(Platform)
+	cmd.SetVersion(Version, Commit, Date)
 	cmd.Execute()
 }
