@@ -24,7 +24,7 @@
 🔑 REGISTRY LOGIN
 ────────────────
 {{- range .Login}}
-  {{shell .}}
+  {{step .}}
 {{- end}}
 {{end}}
 🎯 EXECUTION QUEUES
@@ -51,7 +51,7 @@
 {{- range $b.Tasks}}
 {{- with commandFor $q .}}
       Image:    {{.ImageTag}}
-      Arch:     {{.Architecture}}
+      Arch:     {{.PlatformLabel}}
       Dockerfile: {{.DockerfilePath}}
 {{- if .BuildArgs}}
       Build Args:
@@ -65,10 +65,11 @@
         {{$k}}={{$v}}
 {{- end}}
 {{- end}}
+{{- if .OnlyIfMissing}}
+      Only if needed and not available: {{checks .OnlyIfMissing}}
+{{- end}}
 {{- range .Steps}}
-      Step:     {{shell .}}
-{{- else}}
-      Command:  {{shell .Command}}
+      Step:     {{step .}}
 {{- end}}
 {{- end}}
 {{- end}}

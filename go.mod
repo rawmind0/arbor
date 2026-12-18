@@ -1,9 +1,8 @@
 module github.com/rawmind0/arbor
 
-go 1.26.2
+go 1.27
 
 require (
-	github.com/Masterminds/semver/v3 v3.4.0
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.1
 	github.com/spf13/pflag v1.0.9

@@ -67,22 +67,6 @@ func TestBuildPlan_HelperMethods(t *testing.T) {
 			t.Errorf("GetTotalBatches() = %d, want at least 1", total)
 		}
 	})
-
-	t.Run("GetCommandByImageTag", func(t *testing.T) {
-		for _, queue := range plan.Queues {
-			for _, cmd := range queue.Commands {
-				found := plan.GetCommandByImageTag(cmd.ImageTag)
-				if found == nil {
-					t.Errorf("GetCommandByImageTag(%s) returned nil", cmd.ImageTag)
-				} else if found.ImageTag != cmd.ImageTag {
-					t.Errorf("GetCommandByImageTag(%s) returned wrong command", cmd.ImageTag)
-				}
-			}
-		}
-		if cmd := plan.GetCommandByImageTag("nonexistent:1.0.0"); cmd != nil {
-			t.Error("GetCommandByImageTag should return nil for non-existent tag")
-		}
-	})
 }
 
 func TestLoadFromFile(t *testing.T) {
@@ -197,5 +181,25 @@ func TestLocalLoadNeed(t *testing.T) {
 				t.Errorf("LocalLoadNeed() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// A saved plan is loaded only in the current format: an older plan has no
+// depends_on, so running it would ignore the build order.
+func TestLoadFromFile_FormatVersion(t *testing.T) {
+	plan := planFromExample(t, examples.Minimal, builder.ModeMock)
+	if plan.Metadata.Version != FormatVersion {
+		t.Fatalf("generated plan version = %q, want %q", plan.Metadata.Version, FormatVersion)
+	}
+	plan.Metadata.Version = "1.0.0"
+	for _, format := range []string{"json", "yaml"} {
+		path := filepath.Join(t.TempDir(), "old."+format)
+		if err := plan.SaveToFile(path, format); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadFromFile(path)
+		if err == nil || !strings.Contains(err.Error(), `format version "1.0.0", this arbor reads "`+FormatVersion+`"`) {
+			t.Errorf("%s: expected a format version error, got %v", format, err)
+		}
 	}
 }

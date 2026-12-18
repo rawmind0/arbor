@@ -3,20 +3,22 @@ package config
 import (
 	"fmt"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/rawmind0/arbor/internal/builder"
 )
 
 // ValidateBuild runs the buildability checks shared by validate, plan and build:
-// every Dockerfile follows the BASE contract (see ValidateDockerfiles) and, when
-// push is on, the registry must be usable. Unlike Validate it reads the
-// Dockerfiles from disk. Builder availability is a separate, build-only
+// every Dockerfile follows the BASE contract (see ValidateDockerfiles), and
+// the copies change detection can't follow are reported (see
+// ChangeDetectionWarnings). Unlike Validate it reads the Dockerfiles from disk. Builder availability is a separate, build-only
 // concern (see ValidateBuilder).
 func (c *Config) ValidateBuild() error {
 	if err := c.ValidateDockerfiles(); err != nil {
 		return fmt.Errorf("invalid Dockerfiles:\n%w", err)
 	}
-	if c.Config.Push {
-		return c.ValidatePush()
+	for _, w := range c.ChangeDetectionWarnings() {
+		log.Warn().Msg(w)
 	}
 	return nil
 }
@@ -31,15 +33,6 @@ func (c *Config) ValidateBuilder() error {
 		return fmt.Errorf("unsupported builder '%s': %w", c.Config.Builder, err)
 	}
 	return builderInstance.Validate()
-}
-
-// ValidatePush checks the config can push. owner is required (it defaults to
-// "library" at load time, so this is a defensive guard).
-func (c *Config) ValidatePush() error {
-	if c.Config.Registry.Owner == "" {
-		return fmt.Errorf("push requires config.registry.owner to be set")
-	}
-	return nil
 }
 
 // allImages returns every image across all sources, flattened across the

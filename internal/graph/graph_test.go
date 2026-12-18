@@ -3,6 +3,7 @@ package graph
 import (
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/rawmind0/arbor/internal/config"
@@ -15,10 +16,20 @@ import (
 func sourceGraph(t *testing.T, cfg *config.Config, source string) *Graph {
 	t.Helper()
 	g := NewGraph(cfg, source)
-	if err := g.Build(); err != nil {
-		t.Fatalf("Build: %v", err)
-	}
+	g.Build()
 	return g
+}
+
+// node returns the graph's node of the named image.
+func node(t *testing.T, g *Graph, name string) *Node {
+	t.Helper()
+	for _, n := range g.Nodes {
+		if n.Image.Name == name {
+			return n
+		}
+	}
+	t.Fatalf("no node %q", name)
+	return nil
 }
 
 func names(nodes []*Node) []string {
@@ -43,22 +54,32 @@ func levels(g *Graph) [][]string {
 func TestBuild_Hierarchy(t *testing.T) {
 	g := sourceGraph(t, examples.Load(t, "hierarchy"), "main")
 
-	want := [][]string{{"tools", "ubuntu"}, {"api", "golang", "nodejs", "nodejs22"}, {"backend", "frontend", "worker"}}
+	want := [][]string{
+		{"tools", "ubuntu"},
+		{"ubuntu_api", "ubuntu_golang", "ubuntu_nodejs", "ubuntu_nodejs22"},
+		{"ubuntu_golang_worker", "ubuntu_nodejs_backend", "ubuntu_nodejs_frontend"},
+	}
 	if got := levels(g); !slices.EqualFunc(got, want, slices.Equal) {
 		t.Errorf("levels = %v, want %v", got, want)
 	}
 	deps := map[string][]string{
 		"ubuntu": nil, "tools": nil,
-		"nodejs": {"ubuntu"}, "nodejs22": {"ubuntu"}, "golang": {"ubuntu"}, "api": {"ubuntu"},
-		"frontend": {"nodejs"}, "backend": {"nodejs"}, "worker": {"golang"},
+		"ubuntu_nodejs": {"ubuntu"}, "ubuntu_nodejs22": {"ubuntu"}, "ubuntu_golang": {"ubuntu"}, "ubuntu_api": {"ubuntu"},
+		"ubuntu_nodejs_frontend": {"ubuntu_nodejs"}, "ubuntu_nodejs_backend": {"ubuntu_nodejs"},
+		"ubuntu_golang_worker": {"ubuntu_golang"},
 	}
 	for _, n := range g.Nodes {
 		if got := names(n.Dependencies); !slices.Equal(got, deps[n.Image.Name]) {
 			t.Errorf("%s depends on %v, want %v", n.Image.Name, got, deps[n.Image.Name])
 		}
 	}
-	if got := names(g.findNode("nodejs").Dependents); !slices.Equal(got, []string{"backend", "frontend"}) {
-		t.Errorf("nodejs dependents = %v", got)
+	if got := names(node(t, g, "ubuntu_nodejs").Dependents); !slices.Equal(got, []string{"ubuntu_nodejs_backend", "ubuntu_nodejs_frontend"}) {
+		t.Errorf("ubuntu_nodejs dependents = %v", got)
+	}
+	for _, n := range g.Nodes {
+		if n.Level != len(strings.Split(n.Image.Name, config.NameSeparator))-1 {
+			t.Errorf("%s level = %d, want its depth", n.Image.Name, n.Level)
+		}
 	}
 
 	// Build order is level by level.
@@ -75,11 +96,11 @@ func TestBuild_Hierarchy(t *testing.T) {
 func TestTagsAndParents(t *testing.T) {
 	g := sourceGraph(t, examples.Load(t, "multiarch"), "main")
 	want := map[string][2]string{ // name -> {tag, parent tag}
-		"ubuntu":    {"registry.example.com/myorg/ubuntu:22.04.1", "ubuntu:22.04"},
-		"golang":    {"registry.example.com/myorg/golang:1.23.6", "registry.example.com/myorg/ubuntu:22.04.1"},
-		"app":       {"registry.example.com/myorg/app:1.0.1", "registry.example.com/myorg/golang:1.23.6"},
-		"agent":     {"registry.example.com/myorg/agent:1.0.0", "registry.example.com/myorg/ubuntu:22.04.1"},
-		"agent-app": {"registry.example.com/myorg/agent-app:1.0.0", "registry.example.com/myorg/agent:1.0.0"},
+		"ubuntu":                 {"registry.example.com/myorg/ubuntu:22.04.2", "ubuntu:22.04"},
+		"ubuntu_golang":          {"registry.example.com/myorg/ubuntu_golang:1.23.7", "registry.example.com/myorg/ubuntu:22.04.2"},
+		"ubuntu_golang_app":      {"registry.example.com/myorg/ubuntu_golang_app:1.0.2", "registry.example.com/myorg/ubuntu_golang:1.23.7"},
+		"ubuntu_agent":           {"registry.example.com/myorg/ubuntu_agent:1.0.1", "registry.example.com/myorg/ubuntu:22.04.2"},
+		"ubuntu_agent_agent-app": {"registry.example.com/myorg/ubuntu_agent_agent-app:1.0.1", "registry.example.com/myorg/ubuntu_agent:1.0.1"},
 	}
 	for _, n := range g.Nodes {
 		w := want[n.Image.Name]
@@ -95,7 +116,7 @@ func TestTagsAndParents(t *testing.T) {
 // A root without base_image (the hierarchy's tools) has no parent to inject.
 func TestParentOfRootWithoutBaseImage(t *testing.T) {
 	g := sourceGraph(t, examples.Load(t, "hierarchy"), "main")
-	if got := g.GetParentImageTag(g.findNode("tools")); got != "" {
+	if got := g.GetParentImageTag(node(t, g, "tools")); got != "" {
 		t.Errorf("parent = %q, want none", got)
 	}
 }
@@ -107,28 +128,29 @@ func TestAffectedNodes(t *testing.T) {
 	g := sourceGraph(t, cfg, "main")
 
 	changed := g.GetChangedNodes()
-	if got := names(changed); !slices.Equal(got, []string{"nodejs"}) {
-		t.Fatalf("changed = %v, want [nodejs]", got)
+	if got := names(changed); !slices.Equal(got, []string{"ubuntu_nodejs"}) {
+		t.Fatalf("changed = %v, want [ubuntu_nodejs]", got)
 	}
 	affected := g.GetAffectedNodes(changed)
-	if got := names(affected); !slices.Equal(got, []string{"backend", "frontend", "nodejs"}) {
-		t.Errorf("affected = %v, want nodejs and its children", got)
+	var order []string
+	for _, n := range affected {
+		order = append(order, n.Image.Name)
 	}
-	if affected[0].Image.Name != "nodejs" {
-		t.Errorf("affected not sorted by level: first is %s", affected[0].Image.Name)
+	if want := []string{"ubuntu_nodejs", "ubuntu_nodejs_backend", "ubuntu_nodejs_frontend"}; !slices.Equal(order, want) {
+		t.Errorf("affected = %v, want %v (by level, then name)", order, want)
 	}
 }
 
 // Several roots and leaves in one source.
 func TestMultipleRoots(t *testing.T) {
 	cfg := examples.Files(t, map[string]string{
-		"config.yaml": "images:\n" +
+		"config.yaml": "config:\n  registry:\n    owner: test\nimages:\n" +
 			"  a:\n    version: 1.0.0\n    base_image: alpine:3.18\n" +
 			"    images:\n      a1:\n        version: 1.0.0\n      a2:\n        version: 1.0.0\n" +
 			"  b:\n    version: 1.0.0\n    base_image: alpine:3.18\n",
 	})
 	g := sourceGraph(t, cfg, "main")
-	want := [][]string{{"a", "b"}, {"a1", "a2"}}
+	want := [][]string{{"a", "b"}, {"a_a1", "a_a2"}}
 	if got := levels(g); !slices.EqualFunc(got, want, slices.Equal) {
 		t.Errorf("levels = %v, want %v", got, want)
 	}
@@ -136,22 +158,53 @@ func TestMultipleRoots(t *testing.T) {
 
 // A config without images (no sources) has nothing to build.
 func TestBuild_Empty(t *testing.T) {
-	cfg := examples.Files(t, map[string]string{"config.yaml": "config:\n  builder: docker\n"})
+	cfg := examples.Files(t, map[string]string{"config.yaml": "config:\n  registry:\n    owner: test\n  builder: docker\n"})
 	g := NewGraph(cfg, config.MainSource)
-	if err := g.Build(); err != nil || len(g.Nodes) != 0 || len(g.Levels) != 0 {
-		t.Errorf("empty graph: err=%v nodes=%d levels=%d", err, len(g.Nodes), len(g.Levels))
+	g.Build()
+	if len(g.Nodes) != 0 || len(g.Levels) != 0 {
+		t.Errorf("empty graph: nodes=%d levels=%d", len(g.Nodes), len(g.Levels))
 	}
 }
 
-// The level calculation rejects cycles. (A nested image tree cannot express
-// one, so the nodes are wired by hand here.)
-func TestCalculateLevels_Cycle(t *testing.T) {
-	g := &Graph{}
-	a := &Node{Image: &config.ImageConfig{Name: "a"}}
-	b := &Node{Image: &config.ImageConfig{Name: "b"}}
-	a.Dependencies, b.Dependencies = []*Node{b}, []*Node{a}
-	g.Nodes = []*Node{a, b}
-	if err := g.calculateLevels(); err == nil {
-		t.Error("expected a circular dependency error")
+// The same config always gives the same graph: nodes and levels in name
+// order, never in map order.
+func TestBuild_Deterministic(t *testing.T) {
+	cfg := examples.Load(t, "hierarchy")
+	first := sourceGraph(t, cfg, "main")
+	for i := 0; i < 20; i++ {
+		g := sourceGraph(t, cfg, "main")
+		for j := range first.Nodes {
+			if g.Nodes[j].Image.Name != first.Nodes[j].Image.Name {
+				t.Fatalf("run %d: node %d = %s, first run had %s", i, j, g.Nodes[j].Image.Name, first.Nodes[j].Image.Name)
+			}
+		}
+		for l := range first.Levels {
+			for j := range first.Levels[l] {
+				if g.Levels[l][j].Image.Name != first.Levels[l][j].Image.Name {
+					t.Fatalf("run %d: level %d differs", i, l)
+				}
+			}
+		}
+	}
+}
+
+// The parents a set of images needs FROM: every unplanned ancestor, up to the
+// root, in build order; none when the parent is in the set.
+func TestGetNeededParents(t *testing.T) {
+	g := sourceGraph(t, examples.Load(t, "hierarchy"), "main")
+	frontend := node(t, g, "ubuntu_nodejs_frontend")
+	if got := names(g.GetNeededParents([]*Node{frontend})); !slices.Equal(got, []string{"ubuntu", "ubuntu_nodejs"}) {
+		t.Errorf("needed parents of the frontend = %v, want ubuntu and ubuntu_nodejs", got)
+	}
+	nodejs := node(t, g, "ubuntu_nodejs")
+	if got := names(g.GetNeededParents([]*Node{nodejs, frontend, node(t, g, "ubuntu_nodejs_backend")})); !slices.Equal(got, []string{"ubuntu"}) {
+		t.Errorf("needed parents of nodejs and its children = %v, want ubuntu", got)
+	}
+	if got := g.GetNeededParents([]*Node{node(t, g, "ubuntu"), node(t, g, "tools")}); len(got) != 0 {
+		t.Errorf("roots need no parent, got %v", names(got))
+	}
+	order := g.GetNeededParents([]*Node{node(t, g, "ubuntu_golang_worker"), frontend})
+	if order[0].Image.Name != "ubuntu" {
+		t.Errorf("needed parents not in build order: %v", names(order))
 	}
 }

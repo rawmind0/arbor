@@ -3,6 +3,9 @@ package plan
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -119,8 +122,8 @@ func TestFormatter_Format(t *testing.T) {
 				if !strings.Contains(output, "docker build") && !strings.Contains(output, "podman build") {
 					t.Error("Missing build commands")
 				}
-				if !strings.Contains(output, "# Batch") {
-					t.Error("Missing batch markers")
+				if !strings.Contains(output, "# Level 1") {
+					t.Error("Missing level markers")
 				}
 			},
 		},
@@ -246,8 +249,16 @@ func TestFormatter_formatCommands(t *testing.T) {
 		t.Error("Missing shebang")
 	}
 
-	if !strings.Contains(output, "# Batch") {
-		t.Error("Missing batch markers")
+	if !strings.Contains(output, "# Level 1") || !strings.Contains(output, "# Level 2") {
+		t.Error("Missing level markers")
+	}
+	// The script runs the images one after another and stops at the first
+	// failure: a `wait` would be a no-op, since nothing runs in the background.
+	if !strings.Contains(output, "\nset -e\n") {
+		t.Error("Missing set -e")
+	}
+	if strings.Contains(output, "\nwait\n") {
+		t.Error("Unexpected wait: no command runs in the background")
 	}
 
 	// Should have build commands
@@ -275,6 +286,18 @@ func TestFormatter_formatGraph(t *testing.T) {
 	}
 
 	// Check for nodes - the hierarchy is ubuntu -> {nodejs, golang} -> {frontend, backend, worker}
+	// Each child points to the image it is built FROM.
+	for _, edge := range []string{
+		`"acme/ubuntu_nodejs:20.0.2" -> "acme/ubuntu:22.04.2";`,
+		`"acme/ubuntu_nodejs_frontend:1.0.2" -> "acme/ubuntu_nodejs:20.0.2";`,
+	} {
+		if !strings.Contains(output, edge) {
+			t.Errorf("Missing dependency edge %s", edge)
+		}
+	}
+	if strings.Contains(output, `"acme/ubuntu:22.04.2" ->`) {
+		t.Error("A root has no parent edge")
+	}
 	expectedImages := []string{"ubuntu", "nodejs", "frontend"}
 	for _, img := range expectedImages {
 		if !strings.Contains(output, img) {
@@ -363,8 +386,8 @@ func TestFormatter_EdgeCases(t *testing.T) {
 }
 
 // The commands script runs every step of every image (podman: drop the old
-// local list, build, push) and quotes what the shell would split: the `sh -c`
-// scripts of the login and the cleanup.
+// local list, a failure of which is fine, build, push) and quotes what the
+// shell would split: the login's `sh -c` script.
 func TestFormatter_CommandsRunEveryStep(t *testing.T) {
 	plan := planFromExample(t, examples.Podman, builder.ModeNormal)
 	for _, format := range []string{"commands", "human"} {
@@ -374,10 +397,11 @@ func TestFormatter_CommandsRunEveryStep(t *testing.T) {
 		}
 		out := buf.String()
 		for _, want := range []string{
-			`sh -c 'printf "%s" "$REGISTRY_PASSWORD" | podman login -u "$REGISTRY_USERNAME" --password-stdin registry.example.com'`,
-			`sh -c 'podman manifest rm registry.example.com/myorg/alpine:3.20.0 >/dev/null 2>&1 || true'`,
-			"podman build --platform linux/amd64,linux/arm64 --manifest registry.example.com/myorg/alpine:3.20.0 --jobs 2 ",
-			"podman manifest push --all registry.example.com/myorg/app:v1.0.0 docker://registry.example.com/myorg/app:v1.0.0",
+			`printf "%s" "$REGISTRY_PASSWORD" | podman login -u "$REGISTRY_USERNAME" --password-stdin registry.example.com'`,
+			`sh -c 'if [ -z "${REGISTRY_USERNAME:-}" ]; then`,
+			`podman manifest rm registry.example.com/myorg/alpine:3.21.0 >/dev/null 2>&1 || true`,
+			"podman build --platform linux/amd64,linux/arm64 --manifest registry.example.com/myorg/alpine:3.21.0 --jobs 2 ",
+			"podman manifest push --all registry.example.com/myorg/alpine_python_app:v1.1.0 docker://registry.example.com/myorg/alpine_python_app:v1.1.0",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s output misses %q:\n%s", format, want, out)
@@ -386,20 +410,86 @@ func TestFormatter_CommandsRunEveryStep(t *testing.T) {
 	}
 }
 
-func TestShellJoin(t *testing.T) {
-	tests := []struct {
-		args []string
-		want string
-	}{
-		{[]string{"docker", "build", "-t", "a/b:1.0", "--label", "image.version=1.0", "."},
-			"docker build -t a/b:1.0 --label image.version=1.0 ."},
-		{[]string{"sh", "-c", "echo $X | y"}, `sh -c 'echo $X | y'`},
-		{[]string{"echo", "it's"}, `echo 'it'\''s'`},
-		{[]string{"echo", ""}, `echo ''`},
+// The commands script runs conditional parents like the executor does: on
+// demand, from the bottom up. An available parent ends the chain (its own
+// parent, missing and failing, is neither checked nor built); a missing chain
+// is built top-down, each image once.
+func TestFormatter_CommandsConditionalParents(t *testing.T) {
+	dir := t.TempDir()
+	mark := func(name string) string { return "touch " + filepath.Join(dir, name) }
+	ran := func(name string) bool {
+		_, err := os.Stat(filepath.Join(dir, name))
+		return err == nil
 	}
-	for _, tt := range tests {
-		if got := shellJoin(tt.args); got != tt.want {
-			t.Errorf("shellJoin(%q) = %s, want %s", tt.args, got, tt.want)
+	script := func(p *BuildPlan) {
+		t.Helper()
+		for _, c := range p.Queues[0].Commands {
+			p.Queues[0].Batches = append(p.Queues[0].Batches, Batch{Tasks: []string{c.ImageTag}})
 		}
+		var buf bytes.Buffer
+		if err := NewFormatter(p, &buf).Format("commands"); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("bash", "-c", buf.String()).CombinedOutput(); err != nil {
+			t.Fatalf("script failed: %v\n%s\n%s", err, out, buf.String())
+		}
+	}
+
+	p := shellPlan(
+		[3]string{"root", "", mark("root-built") + "; exit 1"},
+		[3]string{"root-mid", "root", mark("root-mid-built")},
+		[3]string{"root-mid-a", "root-mid", mark("root-mid-a-built")},
+		[3]string{"root-mid-b", "root-mid", mark("root-mid-b-built")},
+	)
+	p.Queues[0].Commands[0].OnlyIfMissing = []builder.Step{{Args: []string{"sh", "-c", mark("root-checked") + "; exit 1"}}}
+	p.Queues[0].Commands[1].OnlyIfMissing = []builder.Step{{Args: []string{"true"}}}
+	script(p)
+	if ran("root-checked") || ran("root-built") || ran("root-mid-built") || !ran("root-mid-a-built") || !ran("root-mid-b-built") {
+		t.Errorf("available parent: root checked=%v built=%v, root-mid built=%v, children built=%v/%v",
+			ran("root-checked"), ran("root-built"), ran("root-mid-built"), ran("root-mid-a-built"), ran("root-mid-b-built"))
+	}
+
+	// Missing all the way up: each conditional parent is built once, though
+	// two children need it.
+	p = shellPlan(
+		[3]string{"top", "", "echo x >> " + filepath.Join(dir, "top-builds")},
+		[3]string{"top-mid", "top", "echo x >> " + filepath.Join(dir, "mid-builds")},
+		[3]string{"top-mid-a", "top-mid", "true"},
+		[3]string{"top-mid-b", "top-mid", "true"},
+	)
+	p.Queues[0].Commands[0].OnlyIfMissing = []builder.Step{{Args: []string{"false"}}}
+	p.Queues[0].Commands[1].OnlyIfMissing = []builder.Step{{Args: []string{"false"}}}
+	script(p)
+	for _, f := range []string{"top-builds", "mid-builds"} {
+		if data, _ := os.ReadFile(filepath.Join(dir, f)); string(data) != "x\n" {
+			t.Errorf("%s = %q, want one build", f, data)
+		}
+	}
+}
+
+// An image without architectures is shown as built for the native platform
+// (the builder's own); one with architectures shows them.
+func TestFormatter_PlatformLabel(t *testing.T) {
+	for _, tt := range []struct {
+		useCase, want string
+	}{
+		{examples.Minimal, NativePlatform},
+		{examples.Hierarchy, "linux/amd64"},
+	} {
+		t.Run(tt.useCase, func(t *testing.T) {
+			p := planFromExample(t, tt.useCase, builder.ModeMock)
+			for format, want := range map[string]string{
+				"human": "Arch:     " + tt.want + "\n",
+				"graph": `\n` + tt.want + `"]`,
+			} {
+				var buf bytes.Buffer
+				if err := NewFormatter(p, &buf).Format(format); err != nil {
+					t.Fatalf("Format(%s): %v", format, err)
+				}
+				if !strings.Contains(buf.String(), want) {
+					t.Errorf("%s format does not show %q:\n%s", format, want, buf.String())
+				}
+			}
+		})
 	}
 }

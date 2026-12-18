@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
+// Client runs git for the repository workDir is in. Every command runs from
+// the repository root, so its output never depends on the directory arbor
+// runs in (git ls-files, for one, only lists the files below the directory it
+// runs in), and every path it takes or returns is relative to that root.
 type Client struct {
 	workDir string
+	root    string // the repository root, once found (see command)
 }
 
 func NewClient(workDir string) *Client {
@@ -19,12 +23,29 @@ func NewClient(workDir string) *Client {
 	return &Client{workDir: workDir}
 }
 
+// command returns a git command run from the repository root (from workDir
+// outside a repository, where it fails like any git command).
+func (c *Client) command(args ...string) *exec.Cmd {
+	if c.root == "" {
+		find := exec.Command("git", "rev-parse", "--show-toplevel")
+		find.Dir = c.workDir
+		if out, err := find.Output(); err == nil {
+			c.root = strings.TrimSpace(string(out))
+		}
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Dir = c.workDir
+	if c.root != "" {
+		cmd.Dir = c.root
+	}
+	return cmd
+}
+
 // IsGitRepo reports whether the working directory is inside a git repository
 // (any subdirectory, a worktree or a submodule, where .git is a file); false
 // when git is not installed.
 func (c *Client) IsGitRepo() bool {
-	cmd := exec.Command("git", "rev-parse", "--git-dir")
-	cmd.Dir = c.workDir
+	cmd := c.command("rev-parse", "--git-dir")
 	return cmd.Run() == nil
 }
 
@@ -34,8 +55,7 @@ func (c *Client) HasCommits() bool {
 		return false
 	}
 
-	cmd := exec.Command("git", "rev-parse", "HEAD")
-	cmd.Dir = c.workDir
+	cmd := c.command("rev-parse", "HEAD")
 	err := cmd.Run()
 	return err == nil
 }
@@ -74,8 +94,7 @@ func (c *Client) refExists(ref string) bool {
 // (`git merge-base <ref> HEAD`). When ref is an ancestor of HEAD (e.g. HEAD~1,
 // or the branch itself), that is ref's own commit.
 func (c *Client) MergeBase(ref string) (string, error) {
-	cmd := exec.Command("git", "merge-base", ref, "HEAD")
-	cmd.Dir = c.workDir
+	cmd := c.command("merge-base", ref, "HEAD")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to find merge base of %q and HEAD: %w", ref, err)
@@ -83,15 +102,21 @@ func (c *Client) MergeBase(ref string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// ChangedSince returns the point changes are measured from, plus every tracked
-// file changed from it to the working tree.
+// ChangedSince returns the point changes are measured from, plus every file
+// changed from it to the working tree (untracked, not ignored files included),
+// as git names them: relative to the repository root, wherever it runs. A
+// moved file is listed under its old and its new path (--no-renames).
 //
-// On a branch (HEAD has commits that baseRef does not) that point is the merge
-// base of baseRef and HEAD, so every commit on the branch plus uncommitted
-// changes count. On the base branch itself (merge base == HEAD, e.g. CI on
-// master after a merge) it is HEAD when there are uncommitted changes, otherwise
-// HEAD~1 — what the last commit brought in — or the empty tree for a repository
-// with a single commit. baseRef is resolved with ResolveBaseRef.
+// That point is always the merge base of baseRef (resolved with
+// ResolveBaseRef) and HEAD, wherever HEAD is: one rule, whatever the branch or
+// the way commits were merged.
+//   - On a branch: where it split from baseRef, so every commit on the branch
+//     plus uncommitted changes count.
+//   - On baseRef itself the merge base is HEAD: only uncommitted changes count.
+//     To measure what a push to the base branch brought in (one commit or
+//     many, merged, squashed, rebased or fast-forwarded), pass the commit
+//     before the push as baseRef (CI: the push event's "before" commit): an
+//     ancestor of HEAD is its own merge base.
 func (c *Client) ChangedSince(baseRef string) (string, []string, error) {
 	if !c.IsGitRepo() {
 		return "", nil, fmt.Errorf("not in a git repository")
@@ -108,14 +133,8 @@ func (c *Client) ChangedSince(baseRef string) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if head, err := c.revParse("HEAD"); err == nil && head == base {
-		if base, err = c.baseOnTargetBranch(); err != nil {
-			return "", nil, err
-		}
-	}
 
-	cmd := exec.Command("git", "diff", "--name-only", base)
-	cmd.Dir = c.workDir
+	cmd := c.command("diff", "-z", "--no-renames", "--name-only", base)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to get changed files: %w", err)
@@ -125,48 +144,24 @@ func (c *Client) ChangedSince(baseRef string) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	return base, append(splitLines(output), untracked...), nil
+	return base, append(splitFiles(output), untracked...), nil
 }
 
-// untrackedFiles returns the files that are not tracked and not ignored, with
-// repository-relative paths like git diff --name-only.
+// untrackedFiles returns the files of the whole repository that are not
+// tracked and not ignored, with repository-relative paths like git diff
+// --name-only.
 func (c *Client) untrackedFiles() ([]string, error) {
-	cmd := exec.Command("git", "ls-files", "--others", "--exclude-standard", "--full-name")
-	cmd.Dir = c.workDir
+	cmd := c.command("ls-files", "-z", "--others", "--exclude-standard")
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list untracked files: %w", err)
 	}
-	return splitLines(output), nil
-}
-
-// baseOnTargetBranch is the base used when HEAD is on the base branch:
-// HEAD with uncommitted changes, else HEAD~1, else the empty tree.
-func (c *Client) baseOnTargetBranch() (string, error) {
-	uncommitted, err := c.GetUncommittedFiles()
-	if err != nil {
-		return "", err
-	}
-	if len(uncommitted) > 0 {
-		return c.revParse("HEAD")
-	}
-	if parent, err := c.revParse("HEAD~1"); err == nil {
-		return parent, nil
-	}
-	// Single commit: everything in it is new.
-	cmd := exec.Command("git", "hash-object", "-t", "tree", os.DevNull)
-	cmd.Dir = c.workDir
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("failed to get the empty tree: %w", err)
-	}
-	return strings.TrimSpace(string(out)), nil
+	return splitFiles(output), nil
 }
 
 // revParse resolves a revision to its commit hash.
 func (c *Client) revParse(rev string) (string, error) {
-	cmd := exec.Command("git", "rev-parse", "--verify", "--quiet", rev+"^{commit}")
-	cmd.Dir = c.workDir
+	cmd := c.command("rev-parse", "--verify", "--quiet", rev+"^{commit}")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("unknown revision %q", rev)
@@ -174,35 +169,18 @@ func (c *Client) revParse(rev string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// GetChangedFiles returns the files changed since the base (see ChangedSince).
-func (c *Client) GetChangedFiles(baseRef string) ([]string, error) {
-	_, files, err := c.ChangedSince(baseRef)
-	return files, err
-}
-
-// ShowFile returns the content of path (relative to the client's working
-// directory, or absolute) at ref. It returns an error wrapping os.ErrNotExist
-// when the file does not exist at that ref.
+// ShowFile returns the content of path (relative to the repository root, as
+// git names it) at ref. It returns an error wrapping os.ErrNotExist when the
+// file does not exist at that ref.
 func (c *Client) ShowFile(ref, path string) ([]byte, error) {
-	if filepath.IsAbs(path) {
-		dir, err := filepath.Abs(c.workDir)
-		if err != nil {
-			return nil, err
-		}
-		if path, err = filepath.Rel(dir, path); err != nil {
-			return nil, err
-		}
-	}
-	spec := ref + ":./" + filepath.ToSlash(filepath.Clean(path))
+	spec := ref + ":" + path
 
-	exists := exec.Command("git", "cat-file", "-e", spec)
-	exists.Dir = c.workDir
+	exists := c.command("cat-file", "-e", spec)
 	if exists.Run() != nil {
 		return nil, fmt.Errorf("%s at %s: %w", path, ref, os.ErrNotExist)
 	}
 
-	cmd := exec.Command("git", "show", spec)
-	cmd.Dir = c.workDir
+	cmd := c.command("show", spec)
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s at %s: %w", path, ref, err)
@@ -210,53 +188,26 @@ func (c *Client) ShowFile(ref, path string) ([]byte, error) {
 	return output, nil
 }
 
-// splitLines turns command output into its non-empty, trimmed lines.
-func splitLines(output []byte) []string {
+// splitFiles turns the output of a git command run with -z into its file
+// names. With -z git prints every name as it is, ended by a NUL; without it,
+// a name with unusual characters (é, ", \) comes quoted and escaped.
+func splitFiles(output []byte) []string {
 	files := []string{}
-	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			files = append(files, line)
+	for _, name := range strings.Split(string(output), "\x00") {
+		if name != "" {
+			files = append(files, name)
 		}
 	}
 	return files
 }
 
-// GetUncommittedFiles returns the files that have been modified but not
-// committed, untracked (not ignored) files included
-func (c *Client) GetUncommittedFiles() ([]string, error) {
-	if !c.IsGitRepo() {
-		return nil, fmt.Errorf("not in a git repository")
-	}
-
-	// Get staged and unstaged changes
-	cmd := exec.Command("git", "diff", "--name-only", "HEAD")
-	cmd.Dir = c.workDir
-	output, err := cmd.Output()
-	if err != nil {
-		// If no HEAD exists (no commits), get all files
-		cmd = exec.Command("git", "ls-files")
-		cmd.Dir = c.workDir
-		output, err = cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get files: %w", err)
-		}
-	}
-
-	untracked, err := c.untrackedFiles()
-	if err != nil {
-		return nil, err
-	}
-	return append(splitLines(output), untracked...), nil
-}
-
-// GetWorkingDirectory returns the git working directory
+// GetWorkingDirectory returns the top-level directory of the repository
 func (c *Client) GetWorkingDirectory() (string, error) {
 	if !c.IsGitRepo() {
 		return "", fmt.Errorf("not in a git repository")
 	}
 
-	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
-	cmd.Dir = c.workDir
+	cmd := c.command("rev-parse", "--show-toplevel")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to get working directory: %w", err)
@@ -271,8 +222,7 @@ func (c *Client) GetCurrentBranch() (string, error) {
 		return "", fmt.Errorf("not in a git repository")
 	}
 
-	cmd := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD")
-	cmd.Dir = c.workDir
+	cmd := c.command("rev-parse", "--abbrev-ref", "HEAD")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to get current branch: %w", err)
@@ -287,14 +237,14 @@ func (c *Client) HeadCommit() (string, error) {
 	return c.revParse("HEAD")
 }
 
-// IsCleanWorkingTree checks if the working tree is clean (no uncommitted changes)
+// IsCleanWorkingTree reports whether no tracked file has uncommitted changes.
+// Untracked files don't count (like git describe --dirty).
 func (c *Client) IsCleanWorkingTree() (bool, error) {
 	if !c.IsGitRepo() {
 		return false, fmt.Errorf("not in a git repository")
 	}
 
-	cmd := exec.Command("git", "status", "--porcelain")
-	cmd.Dir = c.workDir
+	cmd := c.command("status", "--porcelain", "--untracked-files=no")
 	output, err := cmd.Output()
 	if err != nil {
 		return false, fmt.Errorf("failed to check working tree status: %w", err)

@@ -2,8 +2,10 @@ digraph BuildPlan {
   rankdir=BT;
   node [shape=box, style=rounded];
 
-{{range .Queues}}{{range .Commands}}  "{{.ImageTag}}" [label="{{.ImageName}}\n{{.Architecture}}"];
+{{range .Queues}}{{range .Commands}}  "{{.ImageTag}}" [label="{{.ImageName}}\n{{.PlatformLabel}}"];
 {{end}}{{end -}}
+{{range .Queues}}{{range .Commands}}{{if .DependsOn}}  "{{.ImageTag}}" -> "{{.DependsOn}}";
+{{end}}{{end}}{{end -}}
 {{range $qi, $q := .Queues}}
 {{- if gt (len $.Queues) 1}}
   subgraph cluster_queue_{{$qi}} {
